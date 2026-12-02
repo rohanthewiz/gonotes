@@ -58,6 +58,7 @@
           });
         });
         getState().noteCategoryMap = map;
+        getState().noteCategoryMapLoaded = true;
       }
     } catch (error) {
       console.error('Failed to load note-category mappings:', error);
@@ -313,15 +314,40 @@
   // Fetches the note's assigned categories and renders each as a row:
   // [Category Name]  subcat1  subcat2  subcat3
   // Uses bold + primary color for category, muted style for subcategories.
+  //
+  // The page already holds every note's categories in state.noteCategoryMap
+  // (loaded in bulk, refreshed after saves), and the list's rows draw from
+  // it, so the preview does too instead of fetching them again for every
+  // note selected (N-073). Only before that map has loaded does it fetch, and
+  // then it draws only if the same note is still the one shown: a slow
+  // answer for the previous selection must not land under the next.
   async function renderPreviewCategories(noteId) {
     const container = document.getElementById('preview-categories');
     container.innerHTML = '';
 
-    try {
-      const resp = await apiRequest(`/notes/${noteId}/categories`);
-      if (!resp || !resp.data || resp.data.length === 0) return;
+    let cats;
+    const map = getState().noteCategoryMap;
+    if (map && getState().noteCategoryMapLoaded) {
+      cats = (map[noteId] || []).map(m => ({
+        name: m.categoryName,
+        selected_subcategories: m.subcategories
+      }));
+    } else {
+      try {
+        const resp = await apiRequest(`/notes/${noteId}/categories`, { quiet: true });
+        cats = (resp && resp.data) || [];
+      } catch (err) {
+        console.error('Failed to load preview categories:', err);
+        return;
+      }
+      const current = getState().currentNote;
+      if (!current || current.id !== noteId) return; // the selection moved on
+    }
 
-      resp.data.forEach(cat => {
+    try {
+      if (cats.length === 0) return;
+
+      cats.forEach(cat => {
         const row = document.createElement('div');
         row.className = 'preview-cat-row';
 

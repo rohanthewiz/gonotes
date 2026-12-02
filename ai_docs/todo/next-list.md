@@ -61,16 +61,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   restart, which discards the form. Refresh the token while active, and on
   a 401 during an edit ask for the password in place.
 
-- **N-073** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  Avoidable web client costs with the whole library loaded (N-028 stays
-  parked; these apply within it). Every save, delete and batch action
-  re-downloads all notes with bodies although the response already holds
-  the note. A checkbox tick or search keystroke runs the filter and sort
-  twice and rebuilds every row. Search lowercases every body per pass,
-  embedded `data:image` payloads included, which also gives false hits on
-  short terms. Selecting a note fetches categories it already has in
-  `state.noteCategoryMap`, with no stale-response guard.
-
 - **N-074** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Unsent-change queries use `id NOT IN (SELECT …)`, which bytdb evaluates as
   a linear walk of the subquery per outer row: cost grows as changes times
@@ -259,6 +249,27 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-073** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` — Avoidable web client costs. Done,
+  in `web/static/js/app.js` and `cats_subcats.js`:
+  - **No reload after a write:** save, delete, duplicate, batch delete and
+    batch privacy patch `state.notes` from their own responses
+    (`upsertNote`, `patchNotes`, `removeNotes`). Only the category lists
+    are re-read after a save (it can create a category). The stale-write
+    path still reloads, to show the winning version.
+  - **One filter pass per render:** `updateResultCount` uses the count
+    `renderNoteList` just computed (same turn); unchanged rows are reused
+    by signature (`rowSignature`), with the selection and checkbox set on
+    reuse.
+  - **Search** matches a cached lowercase text per note version
+    (`noteSearchText`), with embedded `data:` images removed, so short
+    terms no longer hit base64 and bodies are not lowercased per keystroke.
+  - **Preview categories** come from `state.noteCategoryMap` once loaded;
+    before that the fetch draws only if the same note is still selected.
+  Headless Chrome over CDP (12 checks); the N-071, N-072 and N-086 checks
+  re-run green. Found on the way and fixed in the scratch harness, not the
+  app: a sign-in race that left ≈1 run in 3 on `/login`.
 
 - **N-076** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` — The web list went stale under an

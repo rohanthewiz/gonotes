@@ -1304,6 +1304,42 @@
     if (state.filters.unsynced) loadUnsyncedGuids();
   }
 
+  // upsertNote and removeNotes patch state.notes from a write's own response
+  // instead of re-downloading the whole library, bodies and all, after every
+  // save, delete, duplicate or privacy change (N-073): the server answers
+  // each of those with the note as it now stands. Both re-render and run
+  // notesChanged, as a reload would.
+  function upsertNote(note) {
+    if (!note || note.id === undefined) return;
+    const idx = state.notes.findIndex(n => n.id === note.id);
+    if (idx === -1) state.notes.push(note);
+    else state.notes[idx] = note;
+    afterLocalNotesPatch();
+  }
+
+  // patchNotes upserts several notes with one re-render.
+  function patchNotes(notes) {
+    for (const note of notes) {
+      const idx = state.notes.findIndex(n => n.id === note.id);
+      if (idx === -1) state.notes.push(note);
+      else state.notes[idx] = note;
+    }
+    afterLocalNotesPatch();
+  }
+
+  function removeNotes(ids) {
+    const gone = new Set(ids);
+    if (gone.size === 0) return;
+    state.notes = state.notes.filter(n => !gone.has(n.id));
+    afterLocalNotesPatch();
+  }
+
+  function afterLocalNotesPatch() {
+    renderNoteList();
+    updateResultCount();
+    notesChanged();
+  }
+
   // ============================================
   // "Unsynced" filter
   // ============================================
@@ -1565,7 +1601,9 @@
         }
 
         showToast('Note saved successfully', 'success');
-        await loadNotes();
+        // The response is the saved note; only the category lists, which a
+        // save can extend (a new category typed in), are fetched again.
+        upsertNote(response.data);
         await window.app._loadCategories();
         await window.app._loadNoteCategoryMappings();
         renderNoteList();
@@ -1657,8 +1695,9 @@
       });
 
       showToast('Note deleted', 'success');
+      const deletedId = state.currentNote.id;
       state.currentNote = null;
-      await loadNotes();
+      removeNotes([deletedId]);
       clearPreview();
     } catch (error) {
       showToast('Failed to delete note', 'error');
@@ -1878,7 +1917,7 @@
       window.app.closeModal();
       showToast('Note duplicated', 'success');
 
-      await loadNotes();
+      upsertNote(response.data);
       if (copyCategories) await window.app._loadNoteCategoryMappings();
       renderNoteList();
       window.app.selectNote(newNoteId);
@@ -2053,8 +2092,13 @@
     const loadingState = document.getElementById('loading-state');
     const emptyState = document.getElementById('empty-state');
 
-    // Get filtered and sorted notes
+    // Get filtered and sorted notes. The count is kept for updateResultCount,
+    // which every caller runs straight after this: computing the list twice
+    // per keystroke or checkbox tick was half the work (N-073).
     const filteredNotes = getFilteredNotes();
+    lastRenderedCount = filteredNotes.length;
+    renderedThisTurn = true;
+    queueMicrotask(() => { renderedThisTurn = false; });
 
     // The batch selection is reconciled against the rows about to be drawn, on
     // every render, so the invariant "what is selected is what is visible"
@@ -2076,17 +2120,52 @@
     // Hide empty state
     if (emptyState) emptyState.classList.add('hidden');
 
-    // Create fragment for better performance
+    // Rows whose content has not changed are reused rather than rebuilt
+    // (N-073): a re-render after a checkbox tick or a search keystroke used
+    // to rebuild every row. rowSignature covers everything createNoteRow
+    // draws; the two bits that change without a re-render (the highlighted
+    // row, the ticked checkbox) are set on reuse instead.
     const fragment = document.createDocumentFragment();
-
+    const keep = new Map();
     filteredNotes.forEach(note => {
-      const row = createNoteRow(note);
-      fragment.appendChild(row);
+      const sig = rowSignature(note);
+      const cached = rowCache.get(note.id);
+      let row;
+      if (cached && cached.sig === sig) {
+        row = cached.row;
+        row.classList.toggle('selected', state.currentNote?.id === note.id);
+        const cb = row.querySelector('.note-checkbox');
+        if (cb) cb.checked = state.selectedNotes.has(note.id);
+      } else {
+        row = createNoteRow(note);
+      }
+      keep.set(note.id, { sig, row });
+      fragment.appendChild(row); // moves a reused row; order follows the list
     });
+    rowCache = keep;
 
     // Remove old rows and append new ones
     container.querySelectorAll('.note-row').forEach(row => row.remove());
     container.appendChild(fragment);
+  }
+
+  // Render bookkeeping for the two optimizations above.
+  let rowCache = new Map();   // note id → { sig, row } from the last render
+  let lastRenderedCount = 0;  // length of the list the last render drew
+  let renderedThisTurn = false;
+
+  // rowSignature is everything a row shows, as one string: when it is the
+  // same as last render's, the row can be reused as it is.
+  function rowSignature(note) {
+    const lock = state.noteLocks.get(note.id);
+    const cats = state.noteCategoryMap[note.id];
+    return [
+      note.title, note.is_flagged, note.is_private, note.updated_at,
+      formatRelativeTime(note.updated_at),
+      lock ? lock.label + '@' + lock.since : '',
+      cats ? cats.map(c => c.categoryName).join(',') : '',
+      (note.body || '').substring(0, 101),
+    ].join('\u0000');
   }
 
   function createNoteRow(note) {
@@ -2242,21 +2321,20 @@
             if (isNumericSearch && note.id === parseInt(searchTerm, 10)) {
               return true;
             }
-            return re.test(note.title) ||
-              (note.body && re.test(note.body)) ||
+            const t = noteSearchText(note);
+            return re.test(note.title) || re.test(t.body) ||
               (note.description && re.test(note.description));
           });
         }
       } else {
-        // Substring mode (default): case-insensitive .includes()
+        // Substring mode (default): case-insensitive .includes() against the
+        // cached lowercase text (noteSearchText).
         const searchLower = searchTerm.toLowerCase();
         notes = notes.filter(note => {
           if (isNumericSearch && note.id === parseInt(searchTerm, 10)) {
             return true;
           }
-          return note.title.toLowerCase().includes(searchLower) ||
-            (note.body && note.body.toLowerCase().includes(searchLower)) ||
-            (note.description && note.description.toLowerCase().includes(searchLower));
+          return noteSearchText(note).lower.includes(searchLower);
         });
       }
     }
@@ -2330,6 +2408,32 @@
     }
 
     return applyNoteSort(notes);
+  }
+
+  // noteSearchText is what search matches a note against, computed once per
+  // version of the note instead of on every pass (N-073): the title,
+  // description and body joined and lowercased, with embedded images
+  // (data: URIs, often hundreds of KB of base64) taken out of the body. The
+  // search used to lowercase every body on every keystroke, images included,
+  // which was most of the cost and also matched short terms inside the
+  // base64. Fields are joined with newlines, which a search term (one line
+  // of input) cannot contain, so a match never spans two fields.
+  const searchTextCache = new WeakMap(); // note object → { key, body, lower }
+  const DATA_URI_RE = /data:[a-z]+\/[a-z0-9.+-]+;base64,[a-z0-9+\/=]+/gi;
+
+  function noteSearchText(note) {
+    const key = note.updated_at + '|' + note.version;
+    let cached = searchTextCache.get(note);
+    if (!cached || cached.key !== key) {
+      const body = (note.body || '').replace(DATA_URI_RE, ' ');
+      cached = {
+        key,
+        body,
+        lower: [note.title || '', note.description || '', body].join('\n').toLowerCase()
+      };
+      searchTextCache.set(note, cached);
+    }
+    return cached;
   }
 
   // applyNoteSort orders a note array by the toolbar's sort control. Split out
@@ -2711,11 +2815,13 @@
     // a mid-batch failure leaves exactly the survivors selected.
     const targets = [...state.selectedNotes];
     const failures = [];
+    const deleted = [];
 
     for (const noteId of targets) {
       try {
         // quiet: the summary toast below reports failures once, not per note.
         await apiRequest(`/notes/${noteId}`, { method: 'DELETE', quiet: true });
+        deleted.push(noteId);
         state.selectedNotes.delete(noteId);
         // The preview pane may be showing a note that no longer exists.
         if (state.currentNote && state.currentNote.id === noteId) {
@@ -2732,7 +2838,7 @@
     }
 
     updateBatchActions();
-    await loadNotes();
+    removeNotes(deleted);
 
     if (failures.length === 0) {
       showToast(total === 1 ? 'Note deleted' : `${total} notes deleted`, 'success');
@@ -3049,24 +3155,27 @@
     if (!confirm(`Make ${targets.length} ${noun} ${word}?`)) return;
 
     const failures = [];
+    const moved = [];
     for (const noteId of targets) {
       const note = byId.get(noteId);
       // Already where it needs to be: skip the request. The server would
       // no-op anyway, but a large batch shouldn't pay a round trip per note.
       if (note && note.is_private === makePrivate) continue;
       try {
-        await apiRequest(`/notes/${noteId}/privacy`, {
+        const resp = await apiRequest(`/notes/${noteId}/privacy`, {
           method: 'PUT',
           quiet: true,
           body: JSON.stringify({ is_private: makePrivate })
         });
+        // Each answer is the moved note; patched in once the batch is done.
+        if (resp && resp.data) moved.push(resp.data);
       } catch (error) {
         console.error('Failed to set note privacy:', noteId, error);
         failures.push({ noteId: noteId, message: error.message });
       }
     }
 
-    await loadNotes();
+    patchNotes(moved);
     // The preview's privacy badge and the edit form's checkbox read
     // state.currentNote, which loadNotes has just replaced in state.notes.
     // Not while editing: selectNote leaves edit mode and would drop the form.
@@ -3244,7 +3353,8 @@
   };
 
   function updateResultCount() {
-    const filtered = getFilteredNotes().length;
+    // renderNoteList, run just before in the same turn, already counted.
+    const filtered = renderedThisTurn ? lastRenderedCount : getFilteredNotes().length;
     // Under an advanced query the denominator is what the SERVER scanned, not
     // what this page happens to hold: a query may match notes the page never
     // loaded (soft-deleted ones), and "12 of 8 notes" is worse than no count.
