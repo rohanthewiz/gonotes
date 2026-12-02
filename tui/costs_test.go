@@ -7,6 +7,7 @@ import (
 
 	"gonotes/models"
 
+	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 )
 
@@ -83,5 +84,35 @@ func TestMarkdownCacheHoldsSeveralWidths(t *testing.T) {
 	}
 	if len(mdRenderers) < 2 {
 		t.Errorf("%d renderers cached, want one per width", len(mdRenderers))
+	}
+}
+
+// N-081: "?" lists the app's keys, and the detail view's f and d are its
+// own (flag, delete), not the viewport's paging.
+func TestFullHelpListsTheAppKeysAndDetailPagingIsUnambiguous(t *testing.T) {
+	sess := &session{store: newFakeStore(), cats: newCatsState(), sync: &syncState{},
+		user: &models.User{GUID: "u"}, width: 120, height: 30}
+	b := newBrowseScreen(sess)
+	var all []string
+	for _, group := range b.list.FullHelp() {
+		for _, k := range group {
+			all = append(all, k.Help().Desc)
+		}
+	}
+	joined := strings.Join(all, "|")
+	for _, want := range []string{keys.New.Help().Desc, keys.Edit.Help().Desc, keys.Sync.Help().Desc, "reload"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("full help lacks %q: %s", want, joined)
+		}
+	}
+
+	km := detailViewportKeys()
+	for _, k := range []string{"f", "d"} {
+		if key.Matches(tea.KeyPressMsg{Code: rune(k[0]), Text: k}, km.PageDown, km.HalfPageDown) {
+			t.Errorf("the detail viewport still pages on %q", k)
+		}
+	}
+	if !key.Matches(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}, km.PageDown) {
+		t.Error("space no longer pages down")
 	}
 }

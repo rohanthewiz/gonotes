@@ -66,12 +66,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   one failed renew, its "saving is blocked" banner is not enforced, and one
   goroutine leaks per edit form. The token cache is not keyed by server URL.
 
-- **N-081** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  No TUI screen lists every key. `?` on the list shows the widget's keys and
-  none of the app's (`AdditionalFullHelpKeys` is never set), the short
-  footer is cut off in the wide layout, and in the detail view `f` and `d`
-  (the viewport's paging keys) flag and delete instead.
-
 - **N-082** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Web keyboard and feedback gaps: list rows are not focusable and have no
   arrow navigation; every toast, including the lease-lost warning, vanishes
@@ -203,6 +197,22 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-081** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0103-n075-n081-n080-tui-costs-help-reliability` — No TUI screen listed every key.
+  Done:
+  - **`?` on the list** shows the app's keys as well as the widget's
+    (`AdditionalFullHelpKeys` = `keys.browseFullHelp()`: every handled key
+    but the deliberately unadvertised Capture).
+  - **Wide layout:** the list's own help is hidden and `footerView` draws
+    the help (short or full, following `?`) at the full terminal width
+    under both panes; the panes get `paneHeight`, and `?` re-lays out.
+  - **Detail view:** the viewport no longer pages on `f` and `d`
+    (`detailViewportKeys`; space/pgdn, b/pgup, ctrl+d/ctrl+u remain), so
+    those keys only flag and delete, and the footer advertises paging
+    (`keys.PageScroll`).
+  Tests: a help/paging test in `tui/costs_test.go`, the handled-keys test
+  updated, wide-browse golden regenerated (footer now full width).
 
 - **N-075** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0103-n075-n081-n080-tui-costs-help-reliability` — TUI costs that grew with the

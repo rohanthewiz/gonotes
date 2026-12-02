@@ -82,6 +82,9 @@ type browseScreen struct {
 	// gutter, or 0 when the layout is narrow — which is also the "is the
 	// preview showing" test.
 	previewWidth int
+	// paneHeight is the height the list and preview get: the session height,
+	// less the full-width help footer in the wide layout.
+	paneHeight int
 
 	// clicks turns two clicks on one row into "open that note". See mouse.go.
 	clicks clickTracker
@@ -353,6 +356,10 @@ func newBrowseScreen(sess *session) *browseScreen {
 	// from the same keymap the Update switch dispatches on so the footer can
 	// never advertise a key that no longer works.
 	l.AdditionalShortHelpKeys = func() []key.Binding { return keys.browseHelp() }
+	// "?" shows the full help; it listed only the widget's keys before
+	// (N-081). Every app key the screen handles, Capture aside (it is
+	// deliberately unadvertised; see captureHint).
+	l.AdditionalFullHelpKeys = func() []key.Binding { return keys.browseFullHelp() }
 
 	return &browseScreen{sess: sess, list: l}
 }
@@ -416,7 +423,27 @@ func (s *browseScreen) layout() {
 		s.listWidth = int(float64(s.sess.width) * listWidthFraction)
 		s.previewWidth = s.sess.width - s.listWidth
 	}
-	s.list.SetSize(s.listWidth, s.sess.height)
+	// In the wide layout the help footer spans the whole width under both
+	// panes (footerView). Drawn inside the list, as before, it was cut to
+	// the list's width and lost most of the app's keys (N-081). Narrow, the
+	// list's own footer already has the full width.
+	if s.previewWidth > 0 {
+		s.list.SetShowHelp(false)
+		s.paneHeight = max(1, s.sess.height-lipgloss.Height(s.footerView()))
+	} else {
+		s.list.SetShowHelp(true)
+		s.paneHeight = s.sess.height
+	}
+	s.list.SetSize(s.listWidth, s.paneHeight)
+}
+
+// footerView is the help line (or, after "?", the full help) at the full
+// terminal width, built from the list's own help model so it lists the same
+// keys the list's footer would: the widget's and the app's.
+func (s *browseScreen) footerView() string {
+	h := s.list.Help // a copy: the width set here is the footer's alone
+	h.SetWidth(s.sess.width)
+	return h.View(s.list)
 }
 
 // restyle rebuilds everything the list copied in at construction. The markdown
@@ -849,7 +876,11 @@ func (s *browseScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	}
 
 	var cmd tea.Cmd
+	showAll := s.list.Help.ShowAll
 	s.list, cmd = s.list.Update(msg)
+	if s.list.Help.ShowAll != showAll && s.previewWidth > 0 {
+		s.layout() // "?" changed the footer's height
+	}
 	return s, cmd
 }
 
@@ -888,11 +919,11 @@ func (s *browseScreen) View() string {
 	// Both layouts clamp the list to its pane. JoinHorizontal would pad a short
 	// block itself, but it cannot rescue an over-wide one — and the list can be
 	// over-wide, see the note on clampPane.
-	list := clampPane(s.list.View(), s.listWidth, s.sess.height)
 	if s.previewWidth == 0 {
-		return list
+		return clampPane(s.list.View(), s.listWidth, s.sess.height)
 	}
-	return lipgloss.JoinHorizontal(lipgloss.Top, list, s.previewView())
+	list := clampPane(s.list.View(), s.listWidth, s.paneHeight)
+	return lipgloss.JoinHorizontal(lipgloss.Top, list, s.previewView()) + "\n" + s.footerView()
 }
 
 // leave is what q and the last esc do: quit, unless there is unsynced work on
@@ -941,7 +972,7 @@ func (s *browseScreen) previewView() string {
 			// and rendering a long note whole through glamour on every
 			// selection change was most of the cost of moving the cursor
 			// (N-075). The detail view renders the whole note.
-			head, cut := previewHead(n.Body.String, s.sess.height)
+			head, cut := previewHead(n.Body.String, s.paneHeight)
 			content = renderMarkdownCached(
 				noteCacheKey(n.ID, n.UpdatedAt.Unix())+":head", head, inner)
 			if cut {
@@ -954,7 +985,7 @@ func (s *browseScreen) previewView() string {
 	// Clamp the content to the pane's inner box first, then let the style draw
 	// the rule and gutter around it. Doing it the other way round would measure
 	// the border as content and lose a column of every line.
-	return previewPaneStyle.Render(clampPane(body, inner, s.sess.height))
+	return previewPaneStyle.Render(clampPane(body, inner, s.paneHeight))
 }
 
 var _ screen = (*browseScreen)(nil)

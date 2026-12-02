@@ -43,6 +43,7 @@ type keyMap struct {
 	Flag       key.Binding
 	Categories key.Binding // open the category screen
 	Scroll     key.Binding // help-only: the viewport's own ↑/↓ handling
+	PageScroll key.Binding // detail: page through the body (help only; the viewport handles it)
 	// Duplicate opens the copy dialog on the selected note. Shifted, because
 	// every unshifted letter on these screens is already spent — and "d" of all
 	// letters is the one it must not share, since the neighbouring meaning is
@@ -233,6 +234,14 @@ func defaultKeyMap() keyMap {
 		Scroll: key.NewBinding(
 			key.WithKeys("up", "down"),
 			key.WithHelp("↑/↓", "scroll"),
+		),
+		// PageScroll is the detail view's paging, advertised: space/pgdn,
+		// b/pgup, ctrl+d/ctrl+u. The viewport's own f and d are taken away
+		// there (detailViewportKeys), because on this screen they flag and
+		// delete (N-081).
+		PageScroll: key.NewBinding(
+			key.WithKeys("pgdown", "pgup"),
+			key.WithHelp("space/b", "page"),
 		),
 
 		// "D" rather than a free unshifted letter: browse spends every one of
@@ -619,7 +628,14 @@ func (k keyMap) agentPickerHelp() []key.Binding {
 }
 
 func (k keyMap) detailHelp() []key.Binding {
-	return []key.Binding{k.Scroll, k.Edit, k.Duplicate, k.Flag, k.Delete, k.Back}
+	return []key.Binding{k.Scroll, k.PageScroll, k.Edit, k.Duplicate, k.Flag, k.Delete, k.Back}
+}
+
+// browseFullHelp is what "?" adds to the list's full help: every key the
+// browse screen handles. Capture is left out on purpose (see captureHint).
+func (k keyMap) browseFullHelp() []key.Binding {
+	return []key.Binding{k.Open, k.New, k.Edit, k.Delete, k.Flag, k.Duplicate,
+		k.Categories, k.Query, k.Sync, k.SummarizeClip, k.Refresh, k.Back, k.Quit}
 }
 
 func (k keyMap) formHelp() []key.Binding {

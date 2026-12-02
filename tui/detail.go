@@ -103,6 +103,7 @@ func (s *detailScreen) layout() {
 			viewport.WithWidth(s.sess.width),
 			viewport.WithHeight(vpHeight),
 		)
+		s.vp.KeyMap = detailViewportKeys()
 		s.ready = true
 	} else {
 		s.vp.SetWidth(s.sess.width)
@@ -242,3 +243,15 @@ func (s *detailScreen) View() string {
 var _ screen = (*detailScreen)(nil)
 var _ refresher = (*detailScreen)(nil)
 var _ restyler = (*detailScreen)(nil)
+
+// detailViewportKeys is the viewport's default keymap without f and d. Those
+// page down in a pager, but on this screen they flag and delete, which this
+// screen handles first, so a reader paging with f toggled the flag instead
+// (N-081). Paging stays on space/pgdn, b/pgup and ctrl+d/ctrl+u, and the
+// footer says so (keys.PageScroll).
+func detailViewportKeys() viewport.KeyMap {
+	km := viewport.DefaultKeyMap()
+	km.PageDown = key.NewBinding(key.WithKeys("pgdown", "space"), key.WithHelp("space/pgdn", "page down"))
+	km.HalfPageDown = key.NewBinding(key.WithKeys("ctrl+d"), key.WithHelp("ctrl+d", "½ page down"))
+	return km
+}

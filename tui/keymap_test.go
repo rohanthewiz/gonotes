@@ -179,9 +179,9 @@ func TestHelpSetsAreHandled(t *testing.T) {
 			screen: "detail",
 			help:   keys.detailHelp(),
 			handled: []key.Binding{
-				// Scroll's arrows are not matched by the screen; they fall
-				// through to the viewport, which is a real handler.
-				keys.Scroll, keys.Edit, keys.Duplicate, keys.Flag, keys.Delete,
+				// Scroll's arrows and PageScroll's keys are not matched by the
+				// screen; they fall through to the viewport, a real handler.
+				keys.Scroll, keys.PageScroll, keys.Edit, keys.Duplicate, keys.Flag, keys.Delete,
 				keys.Back, keys.Quit,
 			},
 		},
