@@ -117,6 +117,9 @@ type SyncStatusResponse struct {
 	NoteCount     int    `json:"note_count"`
 	CategoryCount int    `json:"category_count"`
 	Checksum      string `json:"checksum"`
+	// ContentChecksum covers what each item says, not only which items
+	// exist (computeContentChecksum, N-087). Empty from an older hub.
+	ContentChecksum string `json:"content_checksum,omitempty"`
 }
 
 // ============================================================================
@@ -893,10 +896,16 @@ func GetSyncStatus(userGUID string) (*SyncStatusResponse, error) {
 		return nil, serr.Wrap(err, "failed to compute sync checksum")
 	}
 
+	content, err := computeContentChecksum(userGUID)
+	if err != nil {
+		return nil, serr.Wrap(err, "failed to compute content checksum")
+	}
+
 	return &SyncStatusResponse{
-		NoteCount:     noteCount,
-		CategoryCount: categoryCount,
-		Checksum:      checksum,
+		NoteCount:       noteCount,
+		CategoryCount:   categoryCount,
+		Checksum:        checksum,
+		ContentChecksum: content,
 	}, nil
 }
 

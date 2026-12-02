@@ -110,13 +110,21 @@ type SyncClient struct {
 	exitDeclined bool
 
 	// Exponential backoff state — consecutive failures increase wait time.
-	// Cap at maxBackoff to avoid indefinitely long pauses.
+	// Cap at maxBackoff to avoid indefinitely long pauses. lastFailureAt is
+	// when the latest failed cycle ended: the backoff is measured from it.
 	consecutiveFailures int
+	lastFailureAt       time.Time
+
+	// contentDiffers is the last consistency check's finding that this
+	// spoke and the hub hold the same items with different content (N-087).
+	contentDiffers bool
 }
 
 // maxBackoff caps the exponential backoff to prevent excessively long waits
-// between retries when the hub is down for an extended period.
-const maxBackoff = 5 * time.Minute
+// between retries when the hub is down for an extended period. An hour: the
+// backoff starts at the sync interval (5 minutes by default), and a cap at
+// that same 5 minutes, as before, meant it never grew at all.
+const maxBackoff = time.Hour
 
 // ErrSyncInProgress is what a cycle reports when another holds the cycle
 // lock. It used to be a silent success (nil), so SyncNow and SyncOnExit said
@@ -147,7 +155,10 @@ type SyncClientStatus struct {
 	LastSync   *time.Time `json:"last_sync"` // nil if never synced
 	InProgress bool       `json:"in_progress"`
 	LastError  string     `json:"last_error,omitempty"`
-	PeerID     string     `json:"peer_id"`
+	// ContentDiffers: the last check found the same items here and on the
+	// hub with different content (N-087).
+	ContentDiffers bool   `json:"content_differs,omitempty"`
+	PeerID         string `json:"peer_id"`
 
 	Mode              SyncMode   `json:"mode"`                    // "prompt" or "auto"
 	Due               bool       `json:"due"`                     // prompt mode: it is time to ask
@@ -610,6 +621,7 @@ func (sc *SyncClient) GetStatus() *SyncClientStatus {
 	snooze := sc.snoozeUntil
 	rejectedCount := sc.pushRejectedCount
 	rejections := append([]SyncPushRejection(nil), sc.pushRejected...)
+	contentDiffers := sc.contentDiffers
 	sc.stateMu.Unlock()
 
 	status := &SyncClientStatus{
@@ -627,6 +639,7 @@ func (sc *SyncClient) GetStatus() *SyncClientStatus {
 
 		PushRejected:   rejectedCount,
 		PushRejections: rejections,
+		ContentDiffers: contentDiffers,
 	}
 	if !lastSync.IsZero() {
 		status.LastSync = &lastSync
@@ -729,19 +742,14 @@ func (sc *SyncClient) syncLoop(ctx context.Context) {
 
 			// The tick can be finer than the configured interval, so elapsed
 			// time — not "a tick happened" — is what makes a cycle due.
-			if time.Since(sc.LastSync()) < sc.config.Interval {
+			//
+			// After a failure, the wait is the backoff measured from that
+			// failure (N-087). It was measured from the last SUCCESS, which a
+			// down hub pushes ever further back, so the check always passed:
+			// the backoff never delayed anything, and a hub that was down got
+			// a cycle every tick while a healthy one got one per interval.
+			if !sc.cycleDue(time.Now()) {
 				continue
-			}
-
-			// Apply exponential backoff if we've had consecutive failures.
-			// The ticker still fires at the normal interval, but we skip
-			// cycles until the backoff period has elapsed.
-			if sc.failureCount() > 0 {
-				backoff := sc.calculateBackoff()
-				timeSinceLastSync := time.Since(sc.LastSync())
-				if timeSinceLastSync < backoff {
-					continue // Still in backoff period
-				}
 			}
 
 			// A cycle already running (a "Sync now") is not a failure.
@@ -2038,6 +2046,22 @@ func (sc *SyncClient) verifyConsistency(ctx context.Context) error {
 		return serr.Wrap(err, "failed to get local sync status")
 	}
 
+	// Content, not just membership (N-087): the GUID checksum agrees whenever
+	// both sides hold the same items, whatever those items say, so a body
+	// that diverged went unseen. An older hub sends no content checksum, and
+	// then there is nothing to compare.
+	if apiResp.Data.ContentChecksum != "" && localStatus.Checksum == apiResp.Data.Checksum {
+		differs := localStatus.ContentChecksum != apiResp.Data.ContentChecksum
+		sc.stateMu.Lock()
+		sc.contentDiffers = differs
+		sc.stateMu.Unlock()
+		if differs {
+			logger.Warn("This spoke and the hub hold the same notes and categories with different content; "+
+				"a later change to an affected item will bring them back in line",
+				"local_content", localStatus.ContentChecksum, "hub_content", apiResp.Data.ContentChecksum)
+		}
+	}
+
 	if localStatus.Checksum != apiResp.Data.Checksum {
 		logger.Info("Checksum mismatch between local and hub (will converge over time)",
 			"local_checksum", localStatus.Checksum,
@@ -2058,20 +2082,39 @@ func (sc *SyncClient) recordFailure(err error) {
 	defer sc.stateMu.Unlock()
 	sc.consecutiveFailures++
 	sc.lastError = err
+	sc.lastFailureAt = time.Now()
 }
 
-// calculateBackoff returns the wait duration based on consecutive failures.
-// Uses exponential backoff: 1s, 2s, 4s, 8s, ... capped at maxBackoff.
+// calculateBackoff returns how long auto mode waits after a failed cycle:
+// the sync interval after the first failure, doubling with each further one,
+// capped at maxBackoff (never below the interval). It used to start at 1s, so
+// under the one-minute tick it could not delay anything either.
 func (sc *SyncClient) calculateBackoff() time.Duration {
 	failures := sc.failureCount()
-	backoff := time.Second
-	for i := 0; i < failures; i++ {
+	backoff := sc.config.Interval
+	if backoff <= 0 {
+		backoff = time.Minute
+	}
+	for i := 1; i < failures && backoff < maxBackoff; i++ {
 		backoff *= 2
-		if backoff > maxBackoff {
-			return maxBackoff
-		}
+	}
+	if backoff > maxBackoff && sc.config.Interval < maxBackoff {
+		backoff = maxBackoff
 	}
 	return backoff
+}
+
+// cycleDue is auto mode's "run a cycle now?": the interval since the last
+// success when the last cycle worked, the backoff since the last failure
+// when it did not.
+func (sc *SyncClient) cycleDue(now time.Time) bool {
+	sc.stateMu.Lock()
+	failures, failedAt := sc.consecutiveFailures, sc.lastFailureAt
+	sc.stateMu.Unlock()
+	if failures > 0 {
+		return now.Sub(failedAt) >= sc.calculateBackoff()
+	}
+	return now.Sub(sc.LastSync()) >= sc.config.Interval
 }
 
 // ============================================================================

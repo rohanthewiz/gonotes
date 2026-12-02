@@ -62,13 +62,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   flagged on one device is unflagged on the others. Changing that touches
   the wire format (and the mobile app), so it needs a decision, not a patch.
 
-- **N-087** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  Small sync items: auto-mode backoff is measured from the last success, so
-  it never delays anything and a down hub is probed more often than a
-  healthy one; the consistency check hashes GUID sets only, so content
-  divergence is invisible to it. (The empty-body 401 retry that was listed
-  here is fixed; see N-060.)
-
 - **N-092** · raised `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` · value low
   What N-066 left non-atomic. A subcategory rename rewrites the category
   and then every note's links, each note with its own mapping change
@@ -173,6 +166,24 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-087** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0108-n082-n083-n087-web-keys-summarize-sync-backoff` — Small sync items. Done:
+  - **Backoff** is measured from the last failed cycle (`lastFailureAt`,
+    `cycleDue`) and starts at the sync interval, doubling per failure up
+    to an hour (`maxBackoff` was 5 minutes, the default interval, so it
+    never grew). A down hub is now probed less often than a healthy one,
+    not every tick.
+  - **Content checksum** (`models/sync_content_checksum.go`): every live
+    note's title, description, body, tags, privacy and filing, and every
+    category's name, description and subcategories, normalised (NULL =
+    "", sorted subcategories), beside the GUID checksum in
+    `/api/v1/sync/status`. The spoke compares it when the hub sends one
+    (older hubs do not) and the GUIDs agree; a difference is logged and
+    shown as `content_differs` in the client status.
+  Tests: `models/sync_backoff_content_test.go`. Runtime check with a real
+  hub and spoke: after a sync the two content checksums are identical (a
+  private note, a filing, an empty description), nothing flagged.
 
 - **N-083** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0108-n082-n083-n087-web-keys-summarize-sync-backoff` — Summarize failures and
