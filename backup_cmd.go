@@ -189,8 +189,7 @@ func runBackupList(dir, out string) error {
 		fmt.Printf("  %s  %s  %8s%s\n", s.Name, s.TakenAt.Local().Format("2006-01-02 15:04"), humanBytes(s.TotalBytes()), enc)
 	}
 	fmt.Println()
-	fmt.Println("To restore one, stop GoNotes and copy its two .bytdb files over those in " +
-		filepath.Join(dir, "data") + ".")
+	fmt.Println("To restore one, stop GoNotes and run `gonotes restore <name>` (or `gonotes restore` for the newest).")
 	if age := time.Since(sets[0].TakenAt); cfg.Interval > 0 && age > 2*cfg.Interval {
 		fmt.Printf("Note: the newest backup is %s old, more than twice the %s schedule. "+
 			"Backups are taken by a running server or local TUI.\n",

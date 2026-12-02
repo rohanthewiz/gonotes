@@ -224,7 +224,10 @@ type BackupResult struct {
 //	prune to cfg.Keep                          ◀── only after the new set is safe
 //
 // Pruning comes last so that a failed backup never costs an old one.
-func BackupDatabases(cfg BackupConfig) (*BackupResult, error) {
+func BackupDatabases(cfg BackupConfig) (res *BackupResult, err error) {
+	// Every attempt, scheduled or on demand, is recorded for the UIs: a
+	// failed scheduled backup used to be a log line nobody saw (N-085).
+	defer func() { recordBackupOutcome(err) }()
 	if pubDB == nil || privDB == nil {
 		return nil, serr.New("database not initialized - call InitDB first")
 	}
@@ -259,7 +262,6 @@ func BackupDatabases(cfg BackupConfig) (*BackupResult, error) {
 	defer os.RemoveAll(tmpDir)
 
 	set := BackupSet{TakenAt: now}
-	var err error
 	if set.Public, err = backupEngineTo(pubDB, filepath.Join(tmpDir, filepath.Base(PublicDBPath))); err != nil {
 		return nil, serr.Wrap(err, "failed to back up the public database")
 	}
@@ -303,9 +305,68 @@ func BackupDatabases(cfg BackupConfig) (*BackupResult, error) {
 	syncDir(cfg.Dir)
 	set.Path = finalDir
 
-	res := &BackupResult{Set: set}
+	res = &BackupResult{Set: set}
 	res.Pruned = pruneBackups(cfg.Dir, cfg.Keep)
 	return res, nil
+}
+
+// lastBackup is the outcome of this process's most recent backup attempt.
+var lastBackup struct {
+	mu        sync.Mutex
+	attempted time.Time
+	err       string
+}
+
+func recordBackupOutcome(err error) {
+	lastBackup.mu.Lock()
+	defer lastBackup.mu.Unlock()
+	lastBackup.attempted = time.Now().UTC()
+	lastBackup.err = ""
+	if err != nil {
+		lastBackup.err = err.Error()
+	}
+}
+
+// BackupStatus is what a UI shows about backups: the newest set, the
+// settings, and how this process's last attempt went.
+type BackupStatus struct {
+	Dir             string     `json:"dir"`
+	IntervalSeconds float64    `json:"interval_seconds"` // 0 when the schedule is off
+	Keep            int        `json:"keep"`
+	Newest          *BackupSet `json:"newest,omitempty"`
+	Count           int        `json:"count"`
+	LastAttemptAt   *time.Time `json:"last_attempt_at,omitempty"`
+	LastError       string     `json:"last_error,omitempty"` // empty when the last attempt worked
+	// SameDiskAsData is true when the backups sit inside the data directory:
+	// they survive a bad edit, not a lost disk.
+	SameDiskAsData bool `json:"same_disk_as_data"`
+}
+
+// CurrentBackupStatus reads the backup directory and this process's last
+// attempt. Cheap enough to poll: one directory listing plus the manifests.
+func CurrentBackupStatus(cfg BackupConfig) (*BackupStatus, error) {
+	st := &BackupStatus{Dir: cfg.Dir, IntervalSeconds: cfg.Interval.Seconds(), Keep: cfg.Keep}
+	sets, err := ListBackups(cfg.Dir)
+	if err != nil {
+		return nil, err
+	}
+	st.Count = len(sets)
+	if len(sets) > 0 {
+		st.Newest = &sets[0]
+	}
+	lastBackup.mu.Lock()
+	if !lastBackup.attempted.IsZero() {
+		at := lastBackup.attempted
+		st.LastAttemptAt = &at
+		st.LastError = lastBackup.err
+	}
+	lastBackup.mu.Unlock()
+	if absDir, err := filepath.Abs(cfg.Dir); err == nil {
+		if absData, err := filepath.Abs(DataDir); err == nil {
+			st.SameDiskAsData = absDir == absData || strings.HasPrefix(absDir, absData+string(filepath.Separator))
+		}
+	}
+	return st, nil
 }
 
 // backupEngineTo streams one engine's backup into path, hashing as it goes so

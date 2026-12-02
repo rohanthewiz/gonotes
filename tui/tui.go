@@ -197,6 +197,10 @@ type appModel struct {
 	sess  *session
 	stack []screen
 
+	// backupErrShown is the backup failure last put in the status line, so
+	// each poll does not repeat it (N-085).
+	backupErrShown string
+
 	// reauthOpen is set while the session-ended password prompt is up (or
 	// being retried), so a burst of failing requests opens it once.
 	reauthOpen bool
@@ -452,8 +456,28 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case syncTickMsg:
 		// The next tick is scheduled from what the LAST poll found, so an
 		// installation with no hub settles onto the idle rate after one round
-		// rather than asking every minute forever.
-		return m, tea.Batch(syncStatusCmd(m.sess.store), syncTickCmd(m.sess.sync.pollInterval()))
+		// rather than asking every minute forever. Backups are checked on the
+		// same clock (backupStatusCmd).
+		return m, tea.Batch(syncStatusCmd(m.sess.store), backupStatusCmd(m.sess.store),
+			syncTickCmd(m.sess.sync.pollInterval()))
+
+	case backupStatusMsg:
+		// A failed backup is said once per distinct failure; the next
+		// success clears it, so a later failure is said again.
+		if msg.status == nil {
+			return m, nil
+		}
+		if msg.status.LastError == "" {
+			m.backupErrShown = ""
+			return m, nil
+		}
+		if msg.status.LastError == m.backupErrShown {
+			return m, nil
+		}
+		m.backupErrShown = msg.status.LastError
+		return m, func() tea.Msg {
+			return statusNote{text: "Backup failed: " + msg.status.LastError, isErr: true}
+		}
 
 	case statusNote:
 		m.statusText = msg.text

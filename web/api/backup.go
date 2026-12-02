@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"time"
 
 	"gonotes/models"
 
@@ -22,12 +23,17 @@ import (
 // ordinary account's business on a shared hub.
 // ============================================================================
 
-// backupListResponse is the payload of GET /api/v1/admin/backups.
+// backupListResponse is the payload of GET /api/v1/admin/backups: the sets,
+// the settings, and how the last attempt went (models.BackupStatus), which
+// the settings panel and the TUI show (N-085).
 type backupListResponse struct {
 	Dir             string             `json:"dir"`
 	IntervalSeconds float64            `json:"interval_seconds"` // 0 when the schedule is off
 	Keep            int                `json:"keep"`
 	Backups         []models.BackupSet `json:"backups"` // newest first
+	LastAttemptAt   *time.Time         `json:"last_attempt_at,omitempty"`
+	LastError       string             `json:"last_error,omitempty"`
+	SameDiskAsData  bool               `json:"same_disk_as_data"`
 }
 
 // BackupNow handles POST /api/v1/admin/backup
@@ -63,10 +69,16 @@ func ListBackups(ctx rweb.Context) error {
 	if sets == nil {
 		sets = []models.BackupSet{} // an empty JSON array, not null
 	}
-	return writeSuccess(ctx, http.StatusOK, backupListResponse{
+	resp := backupListResponse{
 		Dir:             cfg.Dir,
 		IntervalSeconds: cfg.Interval.Seconds(),
 		Keep:            cfg.Keep,
 		Backups:         sets,
-	})
+	}
+	if st, err := models.CurrentBackupStatus(cfg); err == nil {
+		resp.LastAttemptAt = st.LastAttemptAt
+		resp.LastError = st.LastError
+		resp.SameDiskAsData = st.SameDiskAsData
+	}
+	return writeSuccess(ctx, http.StatusOK, resp)
 }

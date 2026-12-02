@@ -159,3 +159,23 @@ func TestSessionExpiredOpensOnePasswordPrompt(t *testing.T) {
 		t.Error("after esc the prompt never opens again")
 	}
 }
+
+// N-085: a failed backup reaches the status line once per distinct failure.
+func TestBackupFailureIsReportedOnce(t *testing.T) {
+	m := newAppModel(newFakeStore())
+	failed := &models.BackupStatus{LastError: "disk full"}
+
+	next, cmd := m.Update(backupStatusMsg{status: failed})
+	m = next.(appModel)
+	if note, ok := runCmd(cmd).(statusNote); !ok || !note.isErr || !strings.Contains(note.text, "disk full") {
+		t.Fatalf("first report = %+v", note)
+	}
+	if _, cmd := m.Update(backupStatusMsg{status: failed}); cmd != nil {
+		t.Error("the same failure was reported again")
+	}
+	next, _ = m.Update(backupStatusMsg{status: &models.BackupStatus{}})
+	m = next.(appModel)
+	if _, cmd := m.Update(backupStatusMsg{status: failed}); cmd == nil {
+		t.Error("a failure after a success was not reported")
+	}
+}

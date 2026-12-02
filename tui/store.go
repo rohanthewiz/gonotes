@@ -275,6 +275,13 @@ type Store interface {
 	// answer the same three questions — how overdue are we, how much is
 	// waiting, and what should be done about it.
 
+	// BackupStatus reports the newest backup and how the last attempt went
+	// (models.BackupStatus), or (nil, nil) when this session cannot see
+	// backups (over HTTP they are admin-only). Polled with the sync clock so
+	// a failed scheduled backup reaches the status line instead of only a
+	// log (N-085).
+	BackupStatus() (*models.BackupStatus, error)
+
 	// SyncStatus reports the sync clock, or (nil, nil) when this installation
 	// has no sync configured at all. Nil is not an error: most GoNotes
 	// installations are a single machine with no hub, and the UI simply says

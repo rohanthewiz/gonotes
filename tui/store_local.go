@@ -319,6 +319,12 @@ func (s *localStore) ListNoteLocks(userGUID string) ([]models.NoteLock, error) {
 // common case — so every method here starts by asking, and "no sync here" is
 // answered with a nil status rather than an error.
 
+// BackupStatus: in local mode this process takes the backups itself
+// (StartBackupSchedule in runTui), so it reads its own record.
+func (s *localStore) BackupStatus() (*models.BackupStatus, error) {
+	return models.CurrentBackupStatus(models.LoadBackupConfig())
+}
+
 func (s *localStore) SyncStatus() (*models.SyncClientStatus, error) {
 	client := models.GetSyncClient()
 	if client == nil {

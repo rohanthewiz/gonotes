@@ -3769,6 +3769,7 @@
     if (tab === 'settings') {
       const pane = document.getElementById('settings-tab-settings');
       if (pane) pane.innerHTML = buildSettingsHtml();
+      loadBackupSummary();
     }
     // The hub's "could not be synced" list is read fresh on every visit to the
     // Sync tab (sync.js): it is not polled, and an item may have been parked
@@ -3817,10 +3818,107 @@
         </div>
       `;
     }
+    if (state.user && state.user.is_admin) {
+      // Backups (N-085): admin only, like the endpoints behind it. Filled in
+      // by loadBackupSummary once the tab is on screen.
+      html += `
+        <div class="settings-section" id="settings-backups">
+          <h3>Backups</h3>
+          <p class="settings-description" id="backup-summary">Loading…</p>
+          <button class="btn btn-secondary" id="btn-backup-now" onclick="app.backupNow()">Back up now</button>
+        </div>
+      `;
+    }
     if (!html) {
       html = '<p>No settings available.</p>';
     }
     return html;
+  }
+
+  // describeBackups turns GET /admin/backups into the panel's few lines:
+  // the newest backup, the schedule, where they are, and anything wrong.
+  function describeBackups(d) {
+    const lines = [];
+    const newest = d.backups && d.backups[0];
+    if (newest) {
+      lines.push(`Last backup ${formatRelativeTime(newest.taken_at).toLowerCase()} ` +
+        `(${humanSize((newest.public.bytes || 0) + (newest.private.bytes || 0))}), ${d.backups.length} kept.`);
+    } else {
+      lines.push('No backups yet.');
+    }
+    lines.push(d.interval_seconds > 0
+      ? `Taken every ${humanDuration(d.interval_seconds)}, keeping ${d.keep}, in ${d.dir}.`
+      : `Scheduled backups are off (GONOTES_BACKUP_INTERVAL); backups go to ${d.dir}.`);
+    if (d.last_error) lines.push(`⚠ The last backup failed: ${d.last_error}`);
+    if (d.same_disk_as_data) {
+      lines.push('These are on the same disk as the notes: they undo a mistake, not a lost disk. ' +
+        'Set GONOTES_BACKUP_DIR to keep them elsewhere.');
+    }
+    return lines;
+  }
+
+  function humanSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KiB';
+    return (bytes / 1024 / 1024).toFixed(1) + ' MiB';
+  }
+
+  function humanDuration(seconds) {
+    if (seconds % 86400 === 0) return seconds / 86400 === 1 ? 'day' : (seconds / 86400) + ' days';
+    if (seconds % 3600 === 0) return seconds / 3600 === 1 ? 'hour' : (seconds / 3600) + ' hours';
+    return Math.round(seconds / 60) + ' minutes';
+  }
+
+  async function loadBackupSummary() {
+    const el = document.getElementById('backup-summary');
+    if (!el) return null;
+    try {
+      const resp = await apiRequest('/admin/backups', { quiet: true });
+      const d = resp && resp.data;
+      if (!d) return null;
+      el.replaceChildren(...describeBackups(d).map(line => {
+        const div = document.createElement('div');
+        div.textContent = line;
+        if (line.startsWith('⚠')) div.className = 'backup-warning';
+        return div;
+      }));
+      return d;
+    } catch (err) {
+      el.textContent = 'Could not read the backups: ' + err.message;
+      return null;
+    }
+  }
+
+  // backupNow is the panel's button: POST /admin/backup, then the summary
+  // again. An unchanged library keeps the newest set and says so.
+  window.app.backupNow = async function() {
+    const btn = document.getElementById('btn-backup-now');
+    if (btn) { btn.disabled = true; btn.textContent = 'Backing up…'; }
+    try {
+      const resp = await apiRequest('/admin/backup', { method: 'POST' });
+      const r = resp && resp.data;
+      if (r) showToast(r.unchanged ? 'Notes unchanged since the last backup; kept it' : 'Backup taken', 'success');
+    } catch (err) {
+      // apiRequest has toasted the reason.
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Back up now'; }
+      loadBackupSummary();
+    }
+  };
+
+  // warnIfBackupFailed tells an admin, once per page load, that the last
+  // scheduled backup failed: otherwise only the server's log knew (N-085).
+  async function warnIfBackupFailed() {
+    if (!state.user || !state.user.is_admin) return;
+    try {
+      const resp = await apiRequest('/admin/backups', { quiet: true });
+      const d = resp && resp.data;
+      if (d && d.last_error) {
+        showToast('The last backup failed: ' + d.last_error + ' (see ⚙ Settings)', 'error');
+      }
+    } catch (err) {
+      // Not worth a second message.
+    }
   }
 
   // isLoopbackHost reports whether a host name is this machine only. The
@@ -4219,6 +4317,7 @@
 
     const isAuthenticated = await checkAuth();
     if (!isAuthenticated) return;
+    warnIfBackupFailed();
 
     // Load notes, categories, and category mappings.
     // Notes and categories load in parallel; mappings depend on auth but

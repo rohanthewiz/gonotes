@@ -212,6 +212,20 @@ type syncStatusMsg struct {
 	err    error
 }
 
+// backupStatusMsg carries a backup poll (N-085): nil status means nothing
+// to show (no access, or the read failed, which is not worth a message).
+type backupStatusMsg struct{ status *models.BackupStatus }
+
+func backupStatusCmd(st Store) tea.Cmd {
+	return func() tea.Msg {
+		status, err := st.BackupStatus()
+		if err != nil {
+			return backupStatusMsg{}
+		}
+		return backupStatusMsg{status: status}
+	}
+}
+
 // syncTickMsg is the poll timer.
 type syncTickMsg struct{}
 

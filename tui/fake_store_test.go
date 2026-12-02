@@ -27,7 +27,8 @@ import (
 // This has none of that. It is also the only way to exercise failure paths the
 // real stores make hard to produce on demand — see the failWith hook.
 type fakeStore struct {
-	mu sync.Mutex
+	backupStatus *models.BackupStatus // BackupStatus answer (N-085)
+	mu           sync.Mutex
 
 	users  map[string]*models.User // by username
 	passwd map[string]string       // by username
@@ -938,6 +939,19 @@ func (f *fakeStore) setSyncStatus(status *models.SyncClientStatus) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.syncStatus = status
+}
+
+// BackupStatus returns what a test set with setBackupStatus (nil by default).
+func (f *fakeStore) BackupStatus() (*models.BackupStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.backupStatus, nil
+}
+
+func (f *fakeStore) setBackupStatus(st *models.BackupStatus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.backupStatus = st
 }
 
 func (f *fakeStore) SyncStatus() (*models.SyncClientStatus, error) {

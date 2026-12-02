@@ -3948,3 +3948,8 @@ mark.note-search-hit-current {
   justify-content: space-between;
   gap: 8px;
 }
+
+/* A failed backup in the settings panel's Backups section (N-085). */
+.backup-warning {
+  color: var(--danger);
+}

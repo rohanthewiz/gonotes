@@ -1298,6 +1298,34 @@ func linkWriteErr(err error, msg string) error {
 // API it exposes for exactly this purpose. The response body of every one of
 // them is a models.SyncClientStatus, so a single decode target serves the lot.
 
+// BackupStatus reads GET /api/v1/admin/backups. A non-admin is refused
+// (403), which is "nothing to show", not an error.
+func (s *httpStore) BackupStatus() (*models.BackupStatus, error) {
+	var out struct {
+		Dir             string             `json:"dir"`
+		IntervalSeconds float64            `json:"interval_seconds"`
+		Keep            int                `json:"keep"`
+		Backups         []models.BackupSet `json:"backups"`
+		LastAttemptAt   *time.Time         `json:"last_attempt_at"`
+		LastError       string             `json:"last_error"`
+		SameDiskAsData  bool               `json:"same_disk_as_data"`
+	}
+	if err := s.request(http.MethodGet, "/api/v1/admin/backups", nil, &out); err != nil {
+		var ae *apiError
+		if asAPIError(err, &ae) && ae.status == http.StatusForbidden {
+			return nil, nil
+		}
+		return nil, serr.Wrap(err, "failed to read backup status")
+	}
+	st := &models.BackupStatus{Dir: out.Dir, IntervalSeconds: out.IntervalSeconds, Keep: out.Keep,
+		Count: len(out.Backups), LastAttemptAt: out.LastAttemptAt, LastError: out.LastError,
+		SameDiskAsData: out.SameDiskAsData}
+	if len(out.Backups) > 0 {
+		st.Newest = &out.Backups[0]
+	}
+	return st, nil
+}
+
 func (s *httpStore) SyncStatus() (*models.SyncClientStatus, error) {
 	var status models.SyncClientStatus
 	if err := s.request(http.MethodGet, "/api/v1/sync/control/status", nil, &status); err != nil {

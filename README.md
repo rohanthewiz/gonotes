@@ -94,16 +94,19 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" http://localhost:8444/api/v1/a
 curl -s      -H "Authorization: Bearer $TOKEN" http://localhost:8444/api/v1/admin/backups
 ```
 
-**Restoring** is a file copy, with GoNotes stopped. A backup file is a complete database, so putting it in place is the whole procedure:
+**Restoring**, with GoNotes stopped:
 
 ```bash
-cp ~/.gonotes/data/backups/<stamp>/notes_public.bytdb  ~/.gonotes/data/notes_public.bytdb
-cp ~/.gonotes/data/backups/<stamp>/notes_private.bytdb ~/.gonotes/data/notes_private.bytdb
+gonotes restore                     # the newest backup
+gonotes restore 20261118T203000Z    # a named one (see `gonotes backup list`)
+gonotes restore /Volumes/usb/gn/20261118T203000Z   # a set anywhere
 ```
 
-Restore both files from the same backup: they are one snapshot. Edits made after the backup are not in it.
+It checks both files against the set's manifest, moves the current databases to `data/pre-restore-<time>/` (kept, never deleted, so a wrong restore is undone by moving them back), copies the set in, and opens it to prove it works; if it will not open (an encrypted private copy needs the same `GONOTES_ENCRYPTION_KEY`), the previous databases are put back. Both files come from the same backup: they are one snapshot. Edits made after the backup are not in it.
 
-Restoring a sync **spoke** is untested. The backup holds the spoke's sync bookkeeping as of that moment, while the hub separately remembers what it has delivered to that spoke since, so the two may not line up again by themselves. Restoring a hub or a standalone install has no such second party.
+Restoring a sync **spoke** needs one more step, which `gonotes restore` takes: the hub remembers what it has delivered to each spoke, so a spoke restored as-is would never be sent the changes made since its backup, including its own (checked: they stay missing). The restore gives the spoke a new sync identity, keeping its record of what it had already sent, so its next sync fetches everything again and it catches up with the hub. Restoring a hub or a standalone install has no second party to line up with.
+
+Admins see the newest backup, the schedule and any failure in the web UI's ⚙ panel (Settings tab, with a **Back up now** button), are told once at load if the last backup failed, and the TUI says so in its status line.
 
 Migrating from a pre-existing DuckDB database? See [scripts/migrate](scripts/migrate) — a standalone tool that reads the legacy `data/notes.ddb`, decrypts any legacy per-note ciphertext, and writes the two bytdb files.
 

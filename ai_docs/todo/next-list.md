@@ -116,16 +116,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   flagged on one device is unflagged on the others. Changing that touches
   the wire format (and the mobile app), so it needs a decision, not a patch.
 
-- **N-085** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  Backup follow-ups (N-055 landed the mechanism). The web UI has no "Back up
-  now" button or "last backup" line in the ⚙ panel, and the TUI shows
-  nothing; a failed scheduled backup is only a log line. There is no
-  `gonotes restore`: restoring is a documented file copy. Restoring a sync
-  spoke is untested: the backup carries the spoke's sync bookkeeping from
-  that moment while the hub remembers what it delivered since, so check
-  whether a restored spoke converges (and what it needs if not) before
-  anyone relies on it. Sets also sit on the same disk by default.
-
 - **N-087** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Small sync items: auto-mode backoff is measured from the last success, so
   it never delays anything and a down hub is probed more often than a
@@ -237,6 +227,37 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-085** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0050-n085-n078-n079-backups-tui-replies` — Backup follow-ups. Done:
+  - **A restored spoke did not converge; now it does.** Runtime check with
+    a real hub and spoke (`scratchpad/n085/run.sh`): back up the spoke,
+    edit one note and create another there, sync, restore by copying the
+    files, sync: the spoke stays without both, for good (the hub had marked
+    them delivered to that peer id). `gonotes restore` (new
+    `restore_cmd.go`, `models/backup_restore.go`) gives the spoke a new peer
+    id with its sent marks and sync issues moved over
+    (`RenewSyncPeerIdentities`), so the hub serves the whole log again and
+    the spoke applies what it lacks: same check, converged after one sync.
+  - **`gonotes restore [latest|name|path]`:** verifies both files against
+    the manifest, moves the live pair to `data/pre-restore-<stamp>/`, copies
+    the set in (temp file, fsync, rename), opens it, and puts the old pair
+    back if it will not open. Refuses while a server or another process
+    holds the files.
+  - **Status:** every attempt is recorded (`recordBackupOutcome`);
+    `CurrentBackupStatus` and `GET /api/v1/admin/backups` report the last
+    attempt, its error, and whether the backups share the data disk.
+  - **Web ⚙ Settings:** a Backups section for admins (last backup, count,
+    schedule, place, failure, same-disk warning) with **Back up now**; a
+    toast at load when the last backup failed.
+  - **TUI:** `Store.BackupStatus`, polled with the sync clock; a failure
+    goes to the status line once per distinct failure (local mode reads its
+    own record, HTTP mode the admin endpoint; non-admins see nothing).
+  - README restore section rewritten; `gonotes backup list` points at the
+    command.
+  Tests: `models/backup_restore_test.go` (restore and peer renewal in a
+  temp working directory, damaged and missing sets, status after a failed
+  attempt), a TUI test, headless Chrome (6 checks).
 
 - **N-068** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` — A session that expired mid-edit

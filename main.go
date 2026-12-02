@@ -158,6 +158,7 @@ func main() {
 			},
 			accountCommand(defaultDir),
 			backupCommand(defaultDir),
+			restoreCommand(defaultDir),
 		},
 	}
 
