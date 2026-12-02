@@ -48,18 +48,6 @@ then performance, then usability.
 Unless an item says "confirmed", its premise was established by reading the
 code and has not been reproduced at runtime; re-check it when picking it up.
 
-- **N-062** · raised `2026-1118-1516-reliability-perf-usability-review` · value high
-  A conflict's losing edit is still pushed. When a pull resolves a conflict
-  as remote-wins, the spoke applies the remote change and leaves its own
-  pending change in the log, so the same cycle pushes it. The hub applies
-  pushes with no last-writer-wins guard, so the loser overwrites (or is
-  fuzzy-patched onto) the winner there, and the hub marks it delivered to
-  the sender, which therefore never sees the result: the spoke holds one
-  version and the hub and other spokes another. After resolving, rewrite the
-  note's pending changes as one full snapshot of the resolved state
-  (`compactNoteGroupAs`, allowing a group of one), or drop the losers and
-  add an `authored_at` guard to hub apply. No test calls `ResolveConflict`.
-
 - **N-063** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   Conflict detection counts changes that were already pushed.
   `GetPendingNoteChanges` (`models/sync_conflict.go`) has no sync-marker
@@ -291,7 +279,7 @@ code and has not been reproduced at runtime; re-check it when picking it up.
 
 - **N-089** · raised `2026-1201-1908-n059-sync-retry-resend` · value low
   Two gaps in N-059's repairs, both where they meet conflict handling
-  (N-062, N-063). A pulled change parked because the item had local edits
+  (N-063; N-062, the other neighbour, is closed). A pulled change parked because the item had local edits
   waiting is not retried once those edits are pushed, when the hub's copy
   could then be applied safely; it stays parked until a later hub change
   to the item applies or someone dismisses it. And a queued resend is not
@@ -365,6 +353,31 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-062** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-01, `2026-1201-1922-n062-conflict-loser-push` — A conflict's losing edit was still pushed: after
+  a pull resolved a conflict, the spoke's unsent edits went out as recorded,
+  the hub (no last-writer-wins on apply) patched them onto the winner and
+  never handed the result back, and the two sides diverged (confirmed by
+  test). Done, in `models/sync_conflict_settle.go`:
+  - **Rewrite after resolving.** The item's unsent changes become one
+    change carrying it as it stands here, literal values, for the fields
+    they claimed (`compactNoteGroup` / `compactCategoryGroup`, a group of
+    one included). Not a full snapshot, as the item suggested: that would
+    write fields this spoke never edited over the hub's newer values.
+  - **Local wins** now applies the losing change's fields no local edit
+    claims (they were skipped, a divergence the other way), keeping the
+    later authored_at. **A hub delete** retires the unsent edits instead.
+    **Categories** had the same hole (remote always wins there) and get the
+    same rewrite. A rewrite that fails queues a full resend (N-059).
+  - No hub-side `authored_at` guard: the spoke fix is enough for this.
+  Tests: `models/sync_conflict_settle_test.go` (pull against a scripted
+  hub, then the captured push applied on a database playing the hub, both
+  sides compared: remote wins, local wins and a page served twice, hub
+  delete, category; `ResolveConflict`'s rules). All four sync tests fail
+  without the fix; mutations (skip the uncontested fields, losing
+  authored_at, rewrite claiming every field) each fail one. Not run against
+  a live hub and spoke pair.
 
 - **N-059** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-01, `2026-1201-1908-n059-sync-retry-resend` — A sync cycle treated changes that did not land as
