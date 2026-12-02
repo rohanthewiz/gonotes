@@ -36,7 +36,7 @@ with every item's premise re-checked against the code at `e0c2a39`.
 - Open, Validate and Roadmap stay in ID order. Edit an item's text in place
   when its premise changes; keep its ID and `raised`.
 
-**Next ID:** N-094
+**Next ID:** N-095
 
 ## Open
 
@@ -53,16 +53,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   toggles record no change, and sync apply keeps the local value, so a note
   flagged on one device is unflagged on the others. Changing that touches
   the wire format (and the mobile app), so it needs a decision, not a patch.
-
-- **N-092** · raised `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` · value low
-  What N-066 left non-atomic. A subcategory rename rewrites the category
-  and then every note's links, each note with its own mapping change
-  recorded non-blocking (`subcategory_rename.go`), so a failure part-way
-  leaves some notes renamed and unrecorded. And a pulled page commits once
-  per applied change plus once per peer mark, so a 100-change page is
-  about 200 fsyncs; one transaction per database per page would need the
-  transaction threaded through conflict detection and every apply, which
-  read through the plain engines today. Neither has been seen to matter.
 
 ## Validate
 
@@ -135,6 +125,18 @@ session doc marked an item as deferred, so move items here from Open by hand.
   library" signal. If this ever matters, the answer is real server-side
   search and paging, not a silent cap.
 
+- **N-094** · raised `2026-1202-0218-n092-rename-tx` · value low
+  A pulled page commits twice per change (the apply, then the peer mark):
+  measured 0.64s per 100-change page, about 6.4ms per change, for creates
+  and updates alike, so a 10,000-change first sync spends about a minute
+  here. Options, cheapest first: fold the mark into the apply's own
+  transaction (halves it; the peer has to reach every `ApplySync*`), or one
+  transaction per database per page (every read in conflict detection,
+  apply and settle through it, since a later change in a page must see an
+  earlier one, and the writer lock held across a repair's hub fetch).
+  Marking the whole page at its end is not an option: unmarked rows read as
+  unsent local edits and set off false conflicts within the page.
+
 ## Non-goals
 
 - **N-035** · declined `2026-0817-1420-gonotes-note-locks` — Per-field leases.
@@ -158,6 +160,22 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-092** · raised `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` · closed
+  2026-12-02, `2026-1202-0218-n092-rename-tx` — What N-066 left non-atomic. The
+  subcategory rename is done; the pull-page half is split out as N-094.
+  Done, in `models/subcategory_rename.go`: private links and their mapping
+  changes commit in one transaction, then public links, their changes and
+  the definition (`updateCategoryOn`, split out of `UpdateCategory`) in a
+  second. Private first, so a failure between leaves notes under a name the
+  definition lacks (self-healing) and a re-run finishes. Each transaction
+  re-reads links and definition under the writer lock. A soft-deleted
+  note's link is rewritten with no change row and not counted. The
+  non-blocking `recordNoteCategoryMappingChange` lost its last caller and
+  is gone. Tests: `models/subcategory_rename_n092_test.go` (public-half
+  failure with re-run, private-half failure, deleted note); all fail on the
+  old code, where a private-side failure reported success with notes
+  renamed and no change rows.
 
 - **N-074** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0206-n074-unsent-antijoin` — Unsent-change queries were quadratic.
