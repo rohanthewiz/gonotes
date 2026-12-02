@@ -225,6 +225,8 @@
 
     const data = res.body.data || {};
     showError(null);
+    refreshSeq++; // a refresh in flight answers an older run; drop it
+    clearTimeout(refreshTimer);
 
     st.advanced.active = true;
     st.advanced.text = text;
@@ -241,6 +243,33 @@
     setStatus(describeResult(data));
     hidePopup();
     refreshList();
+  };
+
+  // _refreshAdvancedQuery re-runs the active query after the notes changed
+  // (app.js notesChanged), so its rows follow a flag, an edit or a delete
+  // instead of showing the snapshot taken when it was run (N-076). Debounced:
+  // a batch action changes many notes and one re-run covers them all. Quiet:
+  // not recorded in history, and a failure keeps the rows on screen.
+  let refreshTimer = null;
+  let refreshSeq = 0;
+  window.app._refreshAdvancedQuery = function() {
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(async function() {
+      const st = internal().state;
+      if (!st.advanced.active || !st.advanced.text) return;
+      const text = st.advanced.text;
+      const seq = ++refreshSeq;
+      const res = await authedFetch('/notes/query?q=' + encodeURIComponent(text));
+      // Dropped if the query was changed, cleared or re-run meanwhile.
+      if (seq !== refreshSeq || !st.advanced.active || st.advanced.text !== text || !res.ok) return;
+      const data = res.body.data || {};
+      st.advanced.notes = data.notes || [];
+      st.advanced.ordered = !!data.ordered;
+      st.advanced.matched = data.matched || 0;
+      st.advanced.scanned = data.scanned || 0;
+      setStatus(describeResult(data));
+      refreshList();
+    }, 200);
   };
 
   function describeResult(data) {

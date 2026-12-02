@@ -170,5 +170,6 @@ func setupRoutes(s *rweb.Server) {
 	// Items sync parked as needing attention (changes that did not land): the
 	// full list behind status.attention, and clearing one or all of them.
 	s.Get("/api/v1/sync/control/attention", api.SyncControlAttention)
+	s.Get("/api/v1/sync/control/unsynced", api.SyncControlUnsynced) // notes still owed to the hub (list filter)
 	s.Post("/api/v1/sync/control/attention/dismiss", api.SyncControlDismissAttention)
 }

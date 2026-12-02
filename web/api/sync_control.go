@@ -200,6 +200,29 @@ func SyncControlAttention(ctx rweb.Context) error {
 	return writeSuccess(ctx, http.StatusOK, map[string]any{"items": items})
 }
 
+// SyncControlUnsynced handles GET /api/v1/sync/control/unsynced: the GUIDs of
+// notes with changes not yet delivered to the hub, as {"note_guids": [...]},
+// for the list's "Unsynced" filter. 503 when this server does not sync.
+func SyncControlUnsynced(ctx rweb.Context) error {
+	userGUID := GetCurrentUserGUID(ctx)
+	if userGUID == "" {
+		return writeError(ctx, http.StatusUnauthorized, "authentication required")
+	}
+	client := models.GetSyncClient()
+	if client == nil {
+		return writeError(ctx, http.StatusServiceUnavailable, "sync is not configured")
+	}
+	guids, err := client.UnsyncedNoteGUIDs()
+	if err != nil {
+		logger.LogErr(serr.Wrap(err, "failed to list unsynced notes"), "sync control error")
+		return writeError(ctx, http.StatusInternalServerError, "failed to list unsynced notes")
+	}
+	if guids == nil {
+		guids = []string{}
+	}
+	return writeSuccess(ctx, http.StatusOK, map[string]any{"note_guids": guids})
+}
+
 // SyncControlDismissAttention handles POST /api/v1/sync/control/attention/dismiss
 // Clears items sync has parked as needing attention (status.attention): the
 // changes that did not land and could not be repaired automatically.

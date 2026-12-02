@@ -581,7 +581,16 @@
       // quiet: a failed poll is reported once by the status bar's "Server
       // unreachable" (app.js), not by a toast every minute.
       const resp = await apiRequest('/sync/control/status', { quiet: true });
+      const previousPending = spokeStatus ? spokeStatus.pending_changes : null;
       spokeStatus = (resp && resp.data) ? resp.data : null;
+      // The "Unsynced" list filter only means something on a spoke; a server
+      // with no sync client reports no peer. And when the pending count moves
+      // (a sync ran, or an edit was made elsewhere), its list is out of date.
+      window.app._internal.setUnsyncedChipVisible(!!(spokeStatus && spokeStatus.peer_id));
+      if (spokeStatus && previousPending !== null && spokeStatus.pending_changes !== previousPending &&
+          getState().filters.unsynced) {
+        window.app._internal.notesChanged();
+      }
     } catch (err) {
       // An unreachable server is a condition the rest of the UI already
       // reports. Leaving the last known status in place beats blanking the

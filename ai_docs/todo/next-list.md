@@ -86,13 +86,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   through glamour inside `View()` and shows one screenful, and its cache is
   dropped whenever the detail view's different wrap width is used.
 
-- **N-076** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  Web list goes stale under an advanced query: `getFilteredNotes` returns
-  the query's snapshot, mutations update only `state.notes`, and nothing
-  re-runs the query, so a flagged, edited or deleted note keeps its old row.
-  The "Unsynced" filter chip lights up and filters nothing
-  (`state.filters.unsynced` is set and never read; confirmed).
-
 - **N-077** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   Rendered note content has more reach than it should. Mermaid runs with
   `securityLevel: 'loose'`, which allows click handlers and unsanitised
@@ -266,6 +259,25 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-076** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` — The web list went stale under an
+  advanced query, and the "Unsynced" chip filtered nothing. Done:
+  - **`notesChanged()`** (app.js) runs after every reload and after a flag
+    toggle (patched into the query's rows at once); it re-runs an active
+    query through `_refreshAdvancedQuery` (advanced_search.js: debounced
+    200 ms, not recorded in history, dropped if the query changed or was
+    re-run meanwhile).
+  - **Unsynced** now means "the hub has not received it":
+    `GET /api/v1/sync/control/unsynced` (`SyncClient.UnsyncedNoteGUIDs`:
+    unsent non-relay changes plus push retries and resends; parked items
+    excluded, they have their own list). The chip loads the set when
+    turned on and on every `notesChanged`, and when the status poll sees
+    the pending count move. A server with no sync client hides the chip.
+  Tests: `models/sync_unsynced_test.go`. Headless Chrome over CDP against a
+  real hub and spoke (11 checks): flag in and out of an `is_flagged`
+  query; all unsynced before a sync, none after, only the edited note
+  after an edit; the chip hidden on a non-syncing server.
 
 - **N-072** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0014-n070-n086-n071-n072-server-hardening-assets` — The page needed five CDN scripts

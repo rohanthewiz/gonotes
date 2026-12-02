@@ -986,6 +986,44 @@ func (sc *SyncClient) adoptHubIdentity(hubUserGUID, hubUsername string) {
 	}
 }
 
+// UnsyncedNoteGUIDs lists the notes this spoke still owes the hub something
+// for: an edit of its own not yet delivered (relay rows, which record changes
+// it received, do not count), or a push issue still being worked (a retry or
+// a queued full resend). It backs the web list's "Unsynced" filter (N-076),
+// which used to light up and filter nothing.
+//
+// Parked items (attention) are not included: sync has stopped trying them,
+// and they are listed under the sync panel's "Could not be synced" instead.
+func (sc *SyncClient) UnsyncedNoteGUIDs() ([]string, error) {
+	changes, err := GetUnsentChangesForPeer(sc.peerID, "", 0)
+	if err != nil {
+		return nil, serr.Wrap(err, "failed to read unsent note changes")
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(guid string) {
+		if !seen[guid] {
+			seen[guid] = true
+			out = append(out, guid)
+		}
+	}
+	for _, c := range changes {
+		if c.Operation != OperationSync {
+			add(c.NoteGUID)
+		}
+	}
+	issues, err := ListSyncIssues(sc.peerID, SyncIssuePush, "")
+	if err != nil {
+		return nil, err
+	}
+	for _, is := range issues {
+		if is.EntityType == "note" && is.State != SyncIssueAttention {
+			add(is.EntityGUID)
+		}
+	}
+	return out, nil
+}
+
 // pulledChangeOwner is the user every change pulled from the hub is applied
 // as: the hub account this spoke logged in as, or "" when none is recorded
 // (then the change's own user is kept).

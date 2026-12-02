@@ -56,7 +56,10 @@
       matched: 0,
       scanned: 0
     },
-    user: null
+    user: null,
+    // unsyncedGuids is the "Unsynced" filter's answer from the server: a Set
+    // of note GUIDs, or null when the filter is off or not loaded yet.
+    unsyncedGuids: null
   };
 
   // API configuration
@@ -1278,12 +1281,71 @@
         renderNoteList();
         updateResultCount();
         updateSyncStatus('synced', 'Synced');
+        notesChanged();
         return true;
       }
     } catch (error) {
       updateSyncStatus('error', 'Failed to load');
     }
     return false;
+  }
+
+  // notesChanged brings the list's derived views up to date after the notes
+  // changed: every reload, and every change patched in without one (a flag).
+  //
+  // Two views do not derive from state.notes (N-076). An active advanced
+  // query shows the server's answer, a snapshot: a note flagged, edited or
+  // deleted kept its old row until the query was run again, so it is re-run
+  // now (debounced in advanced_search.js). And the "Unsynced" filter shows
+  // the notes the server says are still owed to the hub, which a save
+  // changes.
+  function notesChanged() {
+    if (state.advanced.active && window.app._refreshAdvancedQuery) window.app._refreshAdvancedQuery();
+    if (state.filters.unsynced) loadUnsyncedGuids();
+  }
+
+  // ============================================
+  // "Unsynced" filter
+  // ============================================
+
+  // loadUnsyncedGuids fetches the GUIDs of notes with changes the hub has not
+  // received (GET /sync/control/unsynced) into state.unsyncedGuids and
+  // re-renders. A server that does not sync answers 503: the chip is turned
+  // off and hidden, since there is nothing for a note to be unsynced from.
+  let unsyncedSeq = 0;
+  async function loadUnsyncedGuids() {
+    const seq = ++unsyncedSeq;
+    let resp;
+    try {
+      resp = await apiRequest('/sync/control/unsynced', { quiet: true });
+    } catch (err) {
+      if (seq !== unsyncedSeq) return;
+      if (err.status === 503) {
+        state.filters.unsynced = false;
+        state.unsyncedGuids = null;
+        setUnsyncedChipVisible(false);
+        showToast('This server does not sync with a hub, so no note is unsynced', 'info');
+      } else {
+        showToast('Could not read which notes are unsynced: ' + err.message, 'error');
+      }
+      renderNoteList();
+      updateResultCount();
+      updateActiveFilters();
+      return;
+    }
+    if (seq !== unsyncedSeq) return; // a newer request is on its way
+    state.unsyncedGuids = new Set((resp && resp.data && resp.data.note_guids) || []);
+    renderNoteList();
+    updateResultCount();
+  }
+
+  // setUnsyncedChipVisible shows or hides the chip (and clears it when hidden).
+  function setUnsyncedChipVisible(visible) {
+    const input = document.getElementById('filter-unsynced');
+    if (!input) return;
+    const chip = input.closest('.filter-chip');
+    if (chip) chip.style.display = visible ? '' : 'none';
+    if (!visible) input.checked = false;
   }
 
   // newNote opens an empty form. It answers false when the user chose to keep
@@ -2233,6 +2295,13 @@
       notes = notes.filter(note => note.is_flagged);
     }
 
+    // Unsynced: notes the server says the hub has not received yet. Until the
+    // set has loaded nothing is hidden, rather than briefly showing an empty
+    // list that is not true.
+    if (state.filters.unsynced && state.unsyncedGuids) {
+      notes = notes.filter(note => state.unsyncedGuids.has(note.guid));
+    }
+
     // Apply privacy filter
     if (state.filters.privacy !== 'all') {
       notes = notes.filter(note =>
@@ -2400,6 +2469,11 @@
 
   window.app.toggleUnsyncedFilter = function(checked) {
     state.filters.unsynced = checked;
+    if (checked) {
+      loadUnsyncedGuids();
+    } else {
+      state.unsyncedGuids = null;
+    }
     renderNoteList();
     updateResultCount();
     updateActiveFilters();
@@ -2432,7 +2506,16 @@
           state.currentNote.version = response.data.version;
           renderPreview(state.currentNote);
         }
+        // An advanced query's rows are their own copies: patch the flag in
+        // at once, then notesChanged re-runs the query, since the flag may
+        // be what it selects on.
+        const queried = state.advanced.notes && state.advanced.notes.find(n => n.id === noteId);
+        if (queried) {
+          queried.is_flagged = response.data.is_flagged;
+          queried.version = response.data.version;
+        }
         renderNoteList();
+        notesChanged();
       }
     } catch (error) {
       showToast('Failed to toggle flag', 'error');
@@ -3684,6 +3767,8 @@
   window.app._internal = {
     state,
     apiRequest,
+    notesChanged,
+    setUnsyncedChipVisible,
     showToast,
     escapeHtml,
     renderNoteList,
