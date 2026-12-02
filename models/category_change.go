@@ -118,22 +118,24 @@ func createCategoryDeltaFragment(input CategoryInput, bitmask int16) CategoryFra
 }
 
 // insertCategoryFragment saves a category fragment to the public database.
-func insertCategoryFragment(fragment CategoryFragment) (int64, error) {
+// en is the public database, or its open transaction (see dbEngine.Tx).
+func insertCategoryFragment(en *dbEngine, fragment CategoryFragment) (int64, error) {
 	query := `
 		INSERT INTO category_fragments (id, bitmask, name, description, subcategories)
 		VALUES (nextval('category_fragments_id_seq'), ?, ?, ?, ?)
 		RETURNING id
 	`
 	var fragmentID int64
-	err := pubDB.QueryRow(query, fragment.Bitmask, fragment.Name, fragment.Description, fragment.Subcategories).Scan(&fragmentID)
+	err := en.QueryRow(query, fragment.Bitmask, fragment.Name, fragment.Description, fragment.Subcategories).Scan(&fragmentID)
 	if err != nil {
 		return 0, serr.Wrap(err, "failed to insert category fragment")
 	}
 	return fragmentID, nil
 }
 
-// insertCategoryChange records a category change to the public database.
-func insertCategoryChange(changeGUID, categoryGUID string, operation int32, fragmentID sql.NullInt64, user string) error {
+// insertCategoryChange records a category change to the public database, or
+// to its open transaction when en is one.
+func insertCategoryChange(en *dbEngine, changeGUID, categoryGUID string, operation int32, fragmentID sql.NullInt64, user string) error {
 	query := `
 		INSERT INTO category_changes (id, guid, category_guid, operation, category_fragment_id, change_user)
 		VALUES (nextval('category_changes_id_seq'), ?, ?, ?, ?, ?)
@@ -142,7 +144,7 @@ func insertCategoryChange(changeGUID, categoryGUID string, operation int32, frag
 	if user != "" {
 		userVal = sql.NullString{String: user, Valid: true}
 	}
-	_, err := pubDB.Exec(query, changeGUID, categoryGUID, operation, fragmentID, userVal)
+	_, err := en.Exec(query, changeGUID, categoryGUID, operation, fragmentID, userVal)
 	if err != nil {
 		return serr.Wrap(err, "failed to insert category change")
 	}
@@ -283,51 +285,54 @@ func MarkCategoryChangeSyncedToPeer(categoryChangeID int64, peerID string) error
 	return nil
 }
 
-// recordCategoryCreateChange records a full-fragment create change.
-func recordCategoryCreateChange(category Category, input CategoryInput) {
+// recordCategoryCreateChange records a full-fragment create change in tx,
+// the public database's transaction that created the category, so the two
+// commit together (N-066).
+func recordCategoryCreateChange(tx *dbEngine, category Category, input CategoryInput) error {
 	bitmask := int16(CatFragmentName | CatFragmentDescription | CatFragmentSubcategories)
 	fragment := createCategoryFragmentFromInput(input, bitmask)
-	fragmentID, err := insertCategoryFragment(fragment)
+	fragmentID, err := insertCategoryFragment(tx, fragment)
 	if err != nil {
-		logger.LogErr(err, "failed to record category create fragment", "category_guid", category.GUID)
-		return
+		return serr.Wrap(err, "failed to record category create fragment", "category_guid", category.GUID)
 	}
 	// The owner goes on the change row. It used to be left empty, and a peer
 	// creates the category from change.User, so a spoke filed it under nobody
 	// (created_by NULL), where every category read, filtered on created_by,
 	// could not see it (N-064).
-	if err := insertCategoryChange(GenerateChangeGUID(), category.GUID, OperationCreate,
+	if err := insertCategoryChange(tx, GenerateChangeGUID(), category.GUID, OperationCreate,
 		sql.NullInt64{Int64: fragmentID, Valid: true}, category.CreatedBy.String); err != nil {
-		logger.LogErr(err, "failed to record category create change", "category_guid", category.GUID)
+		return serr.Wrap(err, "failed to record category create change", "category_guid", category.GUID)
 	}
+	return nil
 }
 
-// recordCategoryUpdateChange records a delta-fragment update change.
-func recordCategoryUpdateChange(existing Category, updated Category, input CategoryInput) {
+// recordCategoryUpdateChange records a delta-fragment update change in tx.
+func recordCategoryUpdateChange(tx *dbEngine, existing Category, updated Category, input CategoryInput) error {
 	bitmask := computeCategoryChangeBitmask(existing, input)
 	if bitmask == 0 {
-		return
+		return nil
 	}
 	fragment := createCategoryDeltaFragment(input, bitmask)
-	fragmentID, err := insertCategoryFragment(fragment)
+	fragmentID, err := insertCategoryFragment(tx, fragment)
 	if err != nil {
-		logger.LogErr(err, "failed to record category update fragment", "category_guid", updated.GUID)
-		return
+		return serr.Wrap(err, "failed to record category update fragment", "category_guid", updated.GUID)
 	}
-	if err := insertCategoryChange(GenerateChangeGUID(), updated.GUID, OperationUpdate,
+	if err := insertCategoryChange(tx, GenerateChangeGUID(), updated.GUID, OperationUpdate,
 		sql.NullInt64{Int64: fragmentID, Valid: true}, existing.CreatedBy.String); err != nil {
-		logger.LogErr(err, "failed to record category update change", "category_guid", updated.GUID)
+		return serr.Wrap(err, "failed to record category update change", "category_guid", updated.GUID)
 	}
+	return nil
 }
 
-// recordCategoryDeleteChange records a delete change (no fragment). owner is
-// the deleted category's created_by, passed in because the row is already
-// gone when this runs.
-func recordCategoryDeleteChange(categoryGUID, owner string) {
-	if err := insertCategoryChange(GenerateChangeGUID(), categoryGUID, OperationDelete,
+// recordCategoryDeleteChange records a delete change (no fragment) in tx.
+// owner is the deleted category's created_by, passed in because the row is
+// already gone when this runs.
+func recordCategoryDeleteChange(tx *dbEngine, categoryGUID, owner string) error {
+	if err := insertCategoryChange(tx, GenerateChangeGUID(), categoryGUID, OperationDelete,
 		sql.NullInt64{}, owner); err != nil {
-		logger.LogErr(err, "failed to record category delete change", "category_guid", categoryGUID)
+		return serr.Wrap(err, "failed to record category delete change", "category_guid", categoryGUID)
 	}
+	return nil
 }
 
 // NoteCategoryMappingSnapshot captures a note's complete category state for
@@ -347,9 +352,18 @@ type NoteCategoryMappingSnapshot struct {
 // second, subtly different serializer here would show up as a phantom category
 // diff on the hub.
 func noteCategoryMappingsJSON(noteID int64) (string, error) {
+	return noteCategoryMappingsJSONOn(engineForNoteID(noteID), noteID)
+}
+
+// noteCategoryMappingsJSONOn is noteCategoryMappingsJSON reading the links
+// through en: the note's database, or its open transaction, so a relay
+// recorded in the same transaction as a refiling carries the new filing.
+// Categories are read from the public catalog as committed; nothing that
+// runs in a note transaction writes them.
+func noteCategoryMappingsJSONOn(en *dbEngine, noteID int64) (string, error) {
 	// Read the note's category links from its database, then resolve each
 	// category id to its GUID via the public catalog.
-	links, err := noteLinks(noteID)
+	links, err := noteLinksOn(en, noteID)
 	if err != nil {
 		return "", serr.Wrap(err, "failed to query note categories for mapping snapshot")
 	}
@@ -382,25 +396,34 @@ func noteCategoryMappingsJSON(noteID int64) (string, error) {
 // recordNoteCategoryMappingChange snapshots a note's full category state and
 // records it as a NOTE change in the note's own database. Category ids in
 // the link rows are resolved to GUIDs against the public catalog so the
-// snapshot is portable across machines. Non-blocking.
+// snapshot is portable across machines. Non-blocking: for callers that are
+// not in a transaction with the link write (see
+// recordNoteCategoryMappingChangeOn for those that are).
 func recordNoteCategoryMappingChange(noteID int64) {
 	en := engineForNoteID(noteID)
 	if en == nil {
 		logger.Warn("recordNoteCategoryMappingChange: note not found", "note_id", noteID)
 		return
 	}
+	if err := recordNoteCategoryMappingChangeOn(en, noteID); err != nil {
+		logger.LogErr(err, "failed to record category mapping change", "note_id", noteID)
+	}
+}
 
+// recordNoteCategoryMappingChangeOn records the mapping change through en,
+// normally the transaction that changed the links, so the two commit
+// together (N-066); reading the links through it is what makes the snapshot
+// include that change.
+func recordNoteCategoryMappingChangeOn(en *dbEngine, noteID int64) error {
 	var noteGUID string
 	var owner sql.NullString
 	if err := en.QueryRow(`SELECT guid, created_by FROM notes WHERE id = ? AND deleted_at IS NULL`, noteID).Scan(&noteGUID, &owner); err != nil {
-		logger.LogErr(err, "failed to get note GUID for category mapping change", "note_id", noteID)
-		return
+		return serr.Wrap(err, "failed to get note GUID for category mapping change")
 	}
 
-	mappingsJSON, err := noteCategoryMappingsJSON(noteID)
+	mappingsJSON, err := noteCategoryMappingsJSONOn(en, noteID)
 	if err != nil {
-		logger.LogErr(err, "failed to snapshot note categories for mapping change", "note_id", noteID)
-		return
+		return serr.Wrap(err, "failed to snapshot note categories for mapping change")
 	}
 
 	fragment := NoteFragment{
@@ -410,13 +433,13 @@ func recordNoteCategoryMappingChange(noteID int64) {
 
 	fragmentID, err := insertNoteFragment(en, fragment)
 	if err != nil {
-		logger.LogErr(err, "failed to insert category mapping fragment", "note_guid", noteGUID)
-		return
+		return serr.Wrap(err, "failed to insert category mapping fragment", "note_guid", noteGUID)
 	}
 	if err := insertNoteChange(en, GenerateChangeGUID(), noteGUID, OperationUpdate,
 		sql.NullInt64{Int64: fragmentID, Valid: true}, owner.String); err != nil {
-		logger.LogErr(err, "failed to record category mapping change", "note_guid", noteGUID)
+		return serr.Wrap(err, "failed to record category mapping change", "note_guid", noteGUID)
 	}
+	return nil
 }
 
 // sortMappingsByGUID orders snapshots by category GUID for deterministic

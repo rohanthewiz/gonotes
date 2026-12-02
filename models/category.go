@@ -158,15 +158,17 @@ func CreateCategory(input CategoryInput, userGUID string) (*Category, error) {
 		VALUES (nextval('categories_id_seq'), ?, ?, ?, ?, ?)
 		RETURNING ` + categoryCols
 
+	// The category and its change record commit together (N-066).
 	var category Category
-	err := scanCategory(pubDB.QueryRow(query, categoryGUID, input.Name, description, subcatsJSON, createdBy), &category)
+	err := pubDB.Tx(func(tx *dbEngine) error {
+		if err := scanCategory(tx.QueryRow(query, categoryGUID, input.Name, description, subcatsJSON, createdBy), &category); err != nil {
+			return serr.Wrap(err, "failed to create category")
+		}
+		return recordCategoryCreateChange(tx, category, input)
+	})
 	if err != nil {
-		return nil, serr.Wrap(err, "failed to create category")
+		return nil, err
 	}
-
-	// Record change for sync (non-blocking).
-	recordCategoryCreateChange(category, input)
-
 	return &category, nil
 }
 
@@ -268,19 +270,21 @@ func UpdateCategory(id int64, input CategoryInput, userGUID string) (*Category, 
 	updateQuery := `UPDATE categories
 		SET name = ?, description = ?, subcategories = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ?`
-	if _, err = pubDB.Exec(updateQuery, input.Name, description, subcatsJSON, id); err != nil {
-		return nil, serr.Wrap(err, "failed to update category")
-	}
-
+	// The update and its change record commit together (N-066). The re-read
+	// goes through tx so it sees the update before the commit.
 	var category Category
-	err = scanCategory(pubDB.QueryRow(`SELECT `+categoryCols+` FROM categories WHERE id = ?`, id), &category)
+	err = pubDB.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(updateQuery, input.Name, description, subcatsJSON, id); err != nil {
+			return serr.Wrap(err, "failed to update category")
+		}
+		if err := scanCategory(tx.QueryRow(`SELECT `+categoryCols+` FROM categories WHERE id = ?`, id), &category); err != nil {
+			return serr.Wrap(err, "failed to retrieve updated category")
+		}
+		return recordCategoryUpdateChange(tx, *existing, category, input)
+	})
 	if err != nil {
-		return nil, serr.Wrap(err, "failed to retrieve updated category")
+		return nil, err
 	}
-
-	// Record change for sync (non-blocking).
-	recordCategoryUpdateChange(*existing, category, input)
-
 	return &category, nil
 }
 
@@ -292,14 +296,13 @@ func DeleteCategory(id int64, userGUID string) error {
 		return err
 	}
 
-	if _, err = pubDB.Exec(`DELETE FROM categories WHERE id = ?`, id); err != nil {
-		return serr.Wrap(err, "failed to delete category")
-	}
-
-	// Record change for sync (non-blocking).
-	recordCategoryDeleteChange(existing.GUID, existing.CreatedBy.String)
-
-	return nil
+	// The delete and its change record commit together (N-066).
+	return pubDB.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(`DELETE FROM categories WHERE id = ?`, id); err != nil {
+			return serr.Wrap(err, "failed to delete category")
+		}
+		return recordCategoryDeleteChange(tx, existing.GUID, existing.CreatedBy.String)
+	})
 }
 
 // NoteCategory represents the many-to-many link between notes and
@@ -372,16 +375,15 @@ func AddCategoryToNoteWithSubcategories(noteID, categoryID int64, subcategories 
 		subcatsJSON = sql.NullString{String: string(jsonBytes), Valid: true}
 	}
 
+	// The link and its mapping change commit together (N-066).
 	query := `INSERT INTO note_categories (note_id, category_id, subcategories, created_at)
 		VALUES (?, ?, ?, CURRENT_TIMESTAMP)`
-	if _, err := en.Exec(query, noteID, categoryID, subcatsJSON); err != nil {
-		return serr.Wrap(err, "failed to add category to note")
-	}
-
-	// Record note-category mapping change for sync (non-blocking).
-	recordNoteCategoryMappingChange(noteID)
-
-	return nil
+	return en.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(query, noteID, categoryID, subcatsJSON); err != nil {
+			return serr.Wrap(err, "failed to add category to note")
+		}
+		return recordNoteCategoryMappingChangeOn(tx, noteID)
+	})
 }
 
 // UpdateNoteCategorySubcategories updates the subcategories on an existing
@@ -409,12 +411,12 @@ func UpdateNoteCategorySubcategories(noteID, categoryID int64, subcategories []s
 		subcatsJSON = sql.NullString{String: string(jsonBytes), Valid: true}
 	}
 
-	if _, err := en.Exec(`UPDATE note_categories SET subcategories = ? WHERE note_id = ? AND category_id = ?`, subcatsJSON, noteID, categoryID); err != nil {
-		return serr.Wrap(err, "failed to update subcategories")
-	}
-
-	recordNoteCategoryMappingChange(noteID)
-	return nil
+	return en.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(`UPDATE note_categories SET subcategories = ? WHERE note_id = ? AND category_id = ?`, subcatsJSON, noteID, categoryID); err != nil {
+			return serr.Wrap(err, "failed to update subcategories")
+		}
+		return recordNoteCategoryMappingChangeOn(tx, noteID)
+	})
 }
 
 // RemoveCategoryFromNote unlinks a category from a note. The DELETE is
@@ -425,16 +427,16 @@ func RemoveCategoryFromNote(noteID, categoryID int64) error {
 		return serr.New("relationship not found")
 	}
 
-	result, err := en.Exec(`DELETE FROM note_categories WHERE note_id = ? AND category_id = ?`, noteID, categoryID)
-	if err != nil {
-		return serr.Wrap(err, "failed to remove category from note")
-	}
-	if n, _ := result.RowsAffected(); n == 0 {
-		return serr.New("relationship not found")
-	}
-
-	recordNoteCategoryMappingChange(noteID)
-	return nil
+	return en.Tx(func(tx *dbEngine) error {
+		result, err := tx.Exec(`DELETE FROM note_categories WHERE note_id = ? AND category_id = ?`, noteID, categoryID)
+		if err != nil {
+			return serr.Wrap(err, "failed to remove category from note")
+		}
+		if n, _ := result.RowsAffected(); n == 0 {
+			return serr.New("relationship not found")
+		}
+		return recordNoteCategoryMappingChangeOn(tx, noteID)
+	})
 }
 
 // NoteCategoryAssignment is one entry in the complete category set
@@ -498,7 +500,27 @@ func SetNoteCategories(noteID int64, assignments []NoteCategoryAssignment, userG
 		}
 	}
 
-	current, err := noteLinks(noteID)
+	// The whole diff and its mapping change commit together (N-066): a
+	// failure part-way used to leave some links changed and no change row
+	// for any of them, so peers never heard of the refiling.
+	err = en.Tx(func(tx *dbEngine) error {
+		var err error
+		changed, err = setNoteCategoriesOn(tx, noteID, desired, order)
+		if err != nil || !changed {
+			return err
+		}
+		return recordNoteCategoryMappingChangeOn(tx, noteID)
+	})
+	if err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
+// setNoteCategoriesOn applies SetNoteCategories' diff through en (the note's
+// open transaction) and reports whether any link changed.
+func setNoteCategoriesOn(en *dbEngine, noteID int64, desired map[int64][]string, order []int64) (changed bool, err error) {
+	current, err := noteLinksOn(en, noteID)
 	if err != nil {
 		return false, serr.Wrap(err, "failed to read current note categories")
 	}
@@ -552,10 +574,6 @@ func SetNoteCategories(noteID int64, assignments []NoteCategoryAssignment, userG
 		}
 		changed = true
 	}
-
-	if changed {
-		recordNoteCategoryMappingChange(noteID)
-	}
 	return changed, nil
 }
 
@@ -580,7 +598,12 @@ type noteCategoryLink struct {
 
 // noteLinks reads a note's category links from its database.
 func noteLinks(noteID int64) ([]noteCategoryLink, error) {
-	en := engineForNoteID(noteID)
+	return noteLinksOn(engineForNoteID(noteID), noteID)
+}
+
+// noteLinksOn reads a note's link rows through en (its database or an open
+// transaction on it). A nil en (note not found) yields no links.
+func noteLinksOn(en *dbEngine, noteID int64) ([]noteCategoryLink, error) {
 	if en == nil {
 		return nil, nil
 	}

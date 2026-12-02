@@ -1429,6 +1429,12 @@ func (sc *SyncClient) applyChangeWithConflictDetection(change SyncChange) error 
 	// row applying it recorded carries the same GUID, so marking it here keeps
 	// the next push from sending the hub its own change back. Symmetric with
 	// what the hub does for a spoke's push; see MarkChangeGUIDSyncedToPeer.
+	//
+	// The mark is its own commit, after the apply's transaction (N-066), and
+	// deliberately so: a crash between the two only means the relay row is
+	// pushed once more, and the hub skips a change GUID it already holds
+	// (changeGUIDExists). Folding it into the apply would mean threading the
+	// peer through every ApplySync* function for no change in outcome.
 	MarkChangeGUIDSyncedToPeer(change.GUID, sc.peerID)
 
 	// The remote change won and is applied, but the local edits it beat are

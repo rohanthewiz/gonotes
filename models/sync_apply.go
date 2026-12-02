@@ -3,6 +3,7 @@ package models
 import (
 	"database/sql"
 	"encoding/json"
+	"strconv"
 	"time"
 
 	"github.com/rohanthewiz/logger"
@@ -68,27 +69,41 @@ func ApplySyncNoteCreate(noteGUID, title string, fragment NoteFragment, authored
 		VALUES (nextval('notes_id_seq'), ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 1)
 		RETURNING ` + noteCols
 
+	// The note, its filing and its relay row commit together (N-066): a
+	// crash between them used to leave a note that this machine never
+	// relayed. A failure anywhere fails the apply, which the pull retries.
 	note := &Note{}
-	err := scanNoteRow(en.QueryRow(query,
-		noteGUID, title, description, body, tags, isPrivate, createdBy, createdBy, authoredAt,
-	), note)
+	err := en.Tx(func(tx *dbEngine) error {
+		if err := scanNoteRow(tx.QueryRow(query,
+			noteGUID, title, description, body, tags, isPrivate, createdBy, createdBy, authoredAt,
+		), note); err != nil {
+			return serr.Wrap(err, "failed to insert synced note")
+		}
+		return recordSyncNoteCreate(tx, note, fragment, userGUID, originChangeGUID)
+	})
 	if err != nil {
-		return nil, serr.Wrap(err, "failed to insert synced note")
+		return nil, err
 	}
+	return note, nil
+}
 
+// recordSyncNoteCreate files a just-created synced note and records its relay
+// row, in tx (the note's database transaction).
+func recordSyncNoteCreate(tx *dbEngine, note *Note, fragment NoteFragment, userGUID, originChangeGUID string) error {
+	noteGUID := note.GUID
 	// File the note BEFORE recording the relay, so the relay can carry the
 	// filing. A create once recorded only the plain fields here and left the
 	// mappings to its caller, so a note filed at birth reached the hub filed
 	// and every other peer unfiled.
-	applyIncomingFiling(noteGUID, fragment)
+	applyIncomingFiling(tx, note.ID, fragment)
 
 	// Record OperationSync so it won't be pushed back to the originator.
 	syncFragment := createFragmentFromInput(NoteInput{
-		Title:       title,
-		Description: nullStringToPtr(description),
-		Body:        nullStringToPtr(body),
-		Tags:        nullStringToPtr(tags),
-		IsPrivate:   isPrivate,
+		Title:       note.Title,
+		Description: nullStringToPtr(note.Description),
+		Body:        nullStringToPtr(note.Body),
+		Tags:        nullStringToPtr(note.Tags),
+		IsPrivate:   note.IsPrivate,
 	}, FragmentTitle|FragmentDescription|FragmentBody|FragmentTags|FragmentIsPrivate)
 	// The categories bit is claimed only when the incoming change claimed
 	// it: a create that said nothing about filing must not relay "unfiled"
@@ -98,18 +113,17 @@ func ApplySyncNoteCreate(noteGUID, title string, fragment NoteFragment, authored
 	// category has not arrived yet is skipped above, and so is absent here).
 	if fragment.Bitmask&FragmentCategories != 0 {
 		syncFragment.Bitmask |= FragmentCategories
-		syncFragment.Categories = note.categoriesSnapshotForRelay()
+		syncFragment.Categories = note.categoriesSnapshotForRelay(tx)
 	}
-	if fragmentID, err := insertNoteFragment(en, syncFragment); err != nil {
-		logger.LogErr(err, "failed to record sync note create fragment", "note_guid", noteGUID)
-	} else {
-		if err := insertNoteChange(en, relayChangeGUID(originChangeGUID), noteGUID, OperationSync,
-			sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
-			logger.LogErr(err, "failed to record sync note create change", "note_guid", noteGUID)
-		}
+	fragmentID, err := insertNoteFragment(tx, syncFragment)
+	if err != nil {
+		return serr.Wrap(err, "failed to record sync note create fragment", "note_guid", noteGUID)
 	}
-
-	return note, nil
+	if err := insertNoteChange(tx, relayChangeGUID(originChangeGUID), noteGUID, OperationSync,
+		sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
+		return serr.Wrap(err, "failed to record sync note create change", "note_guid", noteGUID)
+	}
+	return nil
 }
 
 // ApplySyncNoteUpdate updates a note from sync data, preserving the source
@@ -179,75 +193,91 @@ func ApplySyncNoteUpdate(noteGUID string, fragment NoteFragment, authoredAt time
 	// sync_conflict.go) and its job is to land the result, not to ask again.
 	// Bumping still matters — a local form that had the pre-sync note open must
 	// be told its base moved, which is exactly what the counter is for.
-	switch {
-	case fragment.Bitmask&fieldBits == 0:
-		// Categories only: the note row is untouched, version included. A
-		// local refiling does not bump the version either (link rows sit
-		// outside the optimistic-concurrency guard), and an apply must not
-		// make an open editor report a conflict over a field it never edits.
-	case src == dst:
-		_, err = src.Exec(`
-			UPDATE notes SET title = ?, description = ?, body = ?, tags = ?, is_private = ?,
-			    authored_at = ?, synced_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
-			    version = version + 1
-			WHERE guid = ? AND deleted_at IS NULL`,
-			resolved.Title, resolved.Description, resolved.Body, resolved.Tags, resolved.IsPrivate,
-			authoredAt, noteGUID,
-		)
+	// relay records the incoming change in tx: the filing first, then the
+	// relay row snapshotted from the RESOLVED state.
+	//
+	// File the note before the relay is recorded: noteRelayFragment re-reads
+	// the links for the categories bit, and reading them before this point
+	// relayed the PREVIOUS filing — "null" for a note being filed for the
+	// first time, which peers apply as "unfile". After a privacy flip the
+	// links have already moved to dst, which is where this writes.
+	//
+	// The relay is a snapshot rather than the incoming fragment because a
+	// body diff is expressed against the SENDER's previous body: relaying it
+	// verbatim to a third machine asks it to patch a base it may never have
+	// had. A snapshot of what this note now says cannot fail that way. (Same
+	// reasoning as the compactor — see sync_compact.go.)
+	//
+	// The relay carries the note's owner. A peer that does not have the note
+	// yet creates it from this row (operation 9 lands as a create there),
+	// taking created_by from change_user; an empty one filed it under
+	// nobody, invisible to every user (N-064).
+	relay := func(tx *dbEngine) error {
+		applyIncomingFiling(tx, existing.ID, fragment)
+		relayFragment := noteRelayFragment(tx, &resolved, fragment.Bitmask)
+		fragmentID, err := insertNoteFragment(tx, relayFragment)
 		if err != nil {
-			return serr.Wrap(err, "failed to update note from sync")
+			return serr.Wrap(err, "failed to record sync update fragment", "note_guid", noteGUID)
 		}
-	default:
-		// Privacy flip: move the note (and its links) to the other database,
-		// preserving id/guid/created_at.
-		insertQuery := `
-			INSERT INTO notes (id, guid, title, description, body, tags, is_private, is_flagged,
-			                   created_by, updated_by, created_at, updated_at, authored_at, synced_at, deleted_at, version)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?)`
-		if _, err = dst.Exec(insertQuery,
+		if err := insertNoteChange(tx, relayChangeGUID(originChangeGUID), noteGUID, OperationSync,
+			sql.NullInt64{Int64: fragmentID, Valid: true}, existing.CreatedBy.String); err != nil {
+			return serr.Wrap(err, "failed to record sync update change", "note_guid", noteGUID)
+		}
+		return nil
+	}
+
+	// Each write and its relay row commit together (N-066).
+	if src == dst {
+		return dst.Tx(func(tx *dbEngine) error {
+			// Categories only (no row field claimed): the note row is
+			// untouched, version included. A local refiling does not bump the
+			// version either (link rows sit outside the optimistic-
+			// concurrency guard), and an apply must not make an open editor
+			// report a conflict over a field it never edits.
+			if fragment.Bitmask&fieldBits != 0 {
+				if _, err := tx.Exec(`
+					UPDATE notes SET title = ?, description = ?, body = ?, tags = ?, is_private = ?,
+					    authored_at = ?, synced_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
+					    version = version + 1
+					WHERE guid = ? AND deleted_at IS NULL`,
+					resolved.Title, resolved.Description, resolved.Body, resolved.Tags, resolved.IsPrivate,
+					authoredAt, noteGUID,
+				); err != nil {
+					return serr.Wrap(err, "failed to update note from sync")
+				}
+			}
+			return relay(tx)
+		})
+	}
+
+	// Privacy flip: move the note (and its links) to the other database,
+	// preserving id/guid/created_at. As in moveNoteBetweenEngines, dst
+	// commits first (note, links, filing, relay) and src's copy is removed
+	// after, so a crash between leaves the note in both databases with the
+	// newer copy in dst, which repairNotesInBothDatabases keeps.
+	insertQuery := `
+		INSERT INTO notes (id, guid, title, description, body, tags, is_private, is_flagged,
+		                   created_by, updated_by, created_at, updated_at, authored_at, synced_at, deleted_at, version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?)`
+	err = dst.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(insertQuery,
 			existing.ID, existing.GUID, resolved.Title, resolved.Description, resolved.Body, resolved.Tags,
 			resolved.IsPrivate, existing.IsFlagged, existing.CreatedBy, existing.UpdatedBy,
 			existing.CreatedAt, now, authoredAt, existing.DeletedAt, existing.Version+1,
 		); err != nil {
 			return serr.Wrap(err, "failed to insert moved note during sync privacy flip")
 		}
-		if err := moveNoteCategories(src, dst, existing.ID); err != nil {
-			logger.LogErr(err, "failed to move note category links during sync privacy flip", "note_id", existing.ID)
+		if err := copyNoteCategories(src, tx, existing.ID); err != nil {
+			return serr.Wrap(err, "failed to copy note category links during sync privacy flip")
 		}
-		if _, err = src.Exec(`DELETE FROM notes WHERE id = ?`, existing.ID); err != nil {
-			return serr.Wrap(err, "failed to delete note from source database during sync privacy flip")
-		}
+		return relay(tx)
+	})
+	if err != nil {
+		return err
 	}
-
-	// File the note before the relay is recorded: noteRelayFragment re-reads
-	// the links for the categories bit, and reading them before this point
-	// relayed the PREVIOUS filing — "null" for a note being filed for the
-	// first time, which peers apply as "unfile". After a privacy flip the
-	// links have already moved to dst, which is where this writes.
-	applyIncomingFiling(noteGUID, fragment)
-
-	// Record OperationSync in the destination engine — from the RESOLVED
-	// state, not from the incoming fragment.
-	//
-	// The difference only shows when the incoming fragment carried a body
-	// diff: that diff is expressed against the SENDER's previous body, so
-	// relaying it verbatim to a third machine asks it to patch a base it may
-	// never have had. A snapshot of what this note now says cannot fail that
-	// way. (Same reasoning as the compactor — see sync_compact.go.)
-	relay := noteRelayFragment(&resolved, fragment.Bitmask)
-	if fragmentID, err := insertNoteFragment(dst, relay); err != nil {
-		logger.LogErr(err, "failed to record sync update fragment", "note_guid", noteGUID)
-	} else {
-		// The relay carries the note's owner. A peer that does not have the
-		// note yet creates it from this row (operation 9 lands as a create
-		// there), taking created_by from change_user; an empty one filed it
-		// under nobody, invisible to every user (N-064).
-		if err := insertNoteChange(dst, relayChangeGUID(originChangeGUID), noteGUID, OperationSync,
-			sql.NullInt64{Int64: fragmentID, Valid: true}, existing.CreatedBy.String); err != nil {
-			logger.LogErr(err, "failed to record sync update change", "note_guid", noteGUID)
-		}
+	if err := removeNoteFromEngine(src, existing.ID); err != nil {
+		return serr.Wrap(err, "failed to remove the note from its old database during sync privacy flip")
 	}
-
 	return nil
 }
 
@@ -262,22 +292,24 @@ func ApplySyncNoteDelete(noteGUID, originChangeGUID string) error {
 	}
 	en := noteEngine(existing.IsPrivate)
 
-	result, err := en.Exec(
-		`UPDATE notes SET deleted_at = CURRENT_TIMESTAMP, synced_at = CURRENT_TIMESTAMP, version = version + 1 WHERE guid = ? AND deleted_at IS NULL`,
-		noteGUID,
-	)
-	if err != nil {
-		return serr.Wrap(err, "failed to soft-delete synced note")
-	}
-	if n, _ := result.RowsAffected(); n == 0 {
+	// The delete and its relay row commit together (N-066).
+	return en.Tx(func(tx *dbEngine) error {
+		result, err := tx.Exec(
+			`UPDATE notes SET deleted_at = CURRENT_TIMESTAMP, synced_at = CURRENT_TIMESTAMP, version = version + 1 WHERE guid = ? AND deleted_at IS NULL`,
+			noteGUID,
+		)
+		if err != nil {
+			return serr.Wrap(err, "failed to soft-delete synced note")
+		}
+		if n, _ := result.RowsAffected(); n == 0 {
+			return nil
+		}
+		if err := insertNoteChange(tx, relayChangeGUID(originChangeGUID), noteGUID, OperationDelete,
+			sql.NullInt64{}, existing.CreatedBy.String); err != nil {
+			return serr.Wrap(err, "failed to record sync delete change", "note_guid", noteGUID)
+		}
 		return nil
-	}
-
-	if err := insertNoteChange(en, relayChangeGUID(originChangeGUID), noteGUID, OperationDelete,
-		sql.NullInt64{}, existing.CreatedBy.String); err != nil {
-		logger.LogErr(err, "failed to record sync delete change", "note_guid", noteGUID)
-	}
-	return nil
+	})
 }
 
 // ApplySyncCategoryCreate creates a category from sync data (public database).
@@ -294,28 +326,32 @@ func ApplySyncCategoryCreate(categoryGUID, name string, fragment CategoryFragmen
 		VALUES (nextval('categories_id_seq'), ?, ?, ?, ?, ?)
 		RETURNING ` + categoryCols
 
+	// The category and its relay row commit together (N-066).
 	var category Category
-	err := scanCategory(pubDB.QueryRow(query, categoryGUID, name, description, subcategories, createdBy), &category)
-	if err != nil {
-		return nil, serr.Wrap(err, "failed to insert synced category")
-	}
-
-	// The relay claims every field, read back from the row just written,
-	// rather than repeating the incoming fragment: a peer that receives it
-	// creates the category from it, and a relay that claims only part of a
-	// category is refused there as one (see applyIncomingCategoryChange).
-	// The note create relay above does the same.
-	if fragmentID, err := insertCategoryFragment(categorySnapshotFragment(&category, allCategoryFragmentBits)); err != nil {
-		logger.LogErr(err, "failed to record sync category create fragment", "category_guid", categoryGUID)
-	} else {
+	err := pubDB.Tx(func(tx *dbEngine) error {
+		if err := scanCategory(tx.QueryRow(query, categoryGUID, name, description, subcategories, createdBy), &category); err != nil {
+			return serr.Wrap(err, "failed to insert synced category")
+		}
+		// The relay claims every field, read back from the row just written,
+		// rather than repeating the incoming fragment: a peer that receives
+		// it creates the category from it, and a relay that claims only part
+		// of a category is refused there as one (see
+		// applyIncomingCategoryChange). The note create relay does the same.
+		fragmentID, err := insertCategoryFragment(tx, categorySnapshotFragment(&category, allCategoryFragmentBits))
+		if err != nil {
+			return serr.Wrap(err, "failed to record sync category create fragment", "category_guid", categoryGUID)
+		}
 		// Owner on the relay for the same reason as the note relays: the
 		// next peer creates the category from it.
-		if err := insertCategoryChange(relayChangeGUID(originChangeGUID), categoryGUID, OperationSync,
+		if err := insertCategoryChange(tx, relayChangeGUID(originChangeGUID), categoryGUID, OperationSync,
 			sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
-			logger.LogErr(err, "failed to record sync category create change", "category_guid", categoryGUID)
+			return serr.Wrap(err, "failed to record sync category create change", "category_guid", categoryGUID)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
 	return &category, nil
 }
 
@@ -359,19 +395,21 @@ func ApplySyncCategoryUpdate(categoryGUID string, fragment CategoryFragment, ori
 	query := "UPDATE categories SET " + joinStrings(setClauses, ", ") + " WHERE guid = ?"
 	args = append(args, categoryGUID)
 
-	if _, err := pubDB.Exec(query, args...); err != nil {
-		return serr.Wrap(err, "failed to update category from sync")
-	}
-
-	if fragmentID, err := insertCategoryFragment(fragment); err != nil {
-		logger.LogErr(err, "failed to record sync category update fragment", "category_guid", categoryGUID)
-	} else {
-		if err := insertCategoryChange(relayChangeGUID(originChangeGUID), categoryGUID, OperationSync,
-			sql.NullInt64{Int64: fragmentID, Valid: true}, existing.CreatedBy.String); err != nil {
-			logger.LogErr(err, "failed to record sync category update change", "category_guid", categoryGUID)
+	// The update and its relay row commit together (N-066).
+	return pubDB.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(query, args...); err != nil {
+			return serr.Wrap(err, "failed to update category from sync")
 		}
-	}
-	return nil
+		fragmentID, err := insertCategoryFragment(tx, fragment)
+		if err != nil {
+			return serr.Wrap(err, "failed to record sync category update fragment", "category_guid", categoryGUID)
+		}
+		if err := insertCategoryChange(tx, relayChangeGUID(originChangeGUID), categoryGUID, OperationSync,
+			sql.NullInt64{Int64: fragmentID, Valid: true}, existing.CreatedBy.String); err != nil {
+			return serr.Wrap(err, "failed to record sync category update change", "category_guid", categoryGUID)
+		}
+		return nil
+	})
 }
 
 // ApplySyncCategoryDelete deletes a category from sync (public database).
@@ -385,38 +423,43 @@ func ApplySyncCategoryDelete(categoryGUID, originChangeGUID string) error {
 		owner = existing.CreatedBy.String
 	}
 
-	if _, err := pubDB.Exec(`DELETE FROM categories WHERE guid = ?`, categoryGUID); err != nil {
-		return serr.Wrap(err, "failed to delete synced category")
-	}
-
-	if err := insertCategoryChange(relayChangeGUID(originChangeGUID), categoryGUID, OperationDelete,
-		sql.NullInt64{}, owner); err != nil {
-		logger.LogErr(err, "failed to record sync category delete change", "category_guid", categoryGUID)
-	}
-	return nil
+	// The delete and its relay row commit together (N-066).
+	return pubDB.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(`DELETE FROM categories WHERE guid = ?`, categoryGUID); err != nil {
+			return serr.Wrap(err, "failed to delete synced category")
+		}
+		if err := insertCategoryChange(tx, relayChangeGUID(originChangeGUID), categoryGUID, OperationDelete,
+			sql.NullInt64{}, owner); err != nil {
+			return serr.Wrap(err, "failed to record sync category delete change", "category_guid", categoryGUID)
+		}
+		return nil
+	})
 }
 
 // applyIncomingFiling lands an incoming fragment's category mappings, when it
 // carries them. It runs inside ApplySyncNoteCreate/Update, between the note
-// write and the relay record, because the relay snapshots the filing from
-// disk; the ordering is the whole point:
+// write and the relay record, in the same transaction (tx), because the relay
+// snapshots the filing from disk; the ordering is the whole point:
 //
 //	note row ──► links (here) ──► relay row snapshots links ──► peers pull
 //
-// A failure is logged, not returned: the note's fields have already landed,
-// and the relay's snapshot then says what this machine really holds.
-func applyIncomingFiling(noteGUID string, fragment NoteFragment) {
+// A failure is logged, not returned: the note's fields are what the change
+// is mostly about, and the relay's snapshot then says what this machine
+// really holds. (A failed statement does fail the transaction, though, since
+// bytdb refuses to commit after one; a mapping that cannot be parsed or a
+// category not here yet does not.)
+func applyIncomingFiling(tx *dbEngine, noteID int64, fragment NoteFragment) {
 	if fragment.Bitmask&FragmentCategories == 0 || !fragment.Categories.Valid {
 		return
 	}
-	if err := ApplySyncNoteCategoryMapping(noteGUID, fragment.Categories.String); err != nil {
-		logger.LogErr(err, "failed to apply synced category mappings", "note_guid", noteGUID)
+	if err := applySyncNoteCategoryMappingOn(tx, noteID, fragment.Categories.String); err != nil {
+		logger.LogErr(err, "failed to apply synced category mappings", "note_id", noteID)
 	}
 }
 
 // ApplySyncNoteCategoryMapping replaces a note's entire category set from a
 // sync snapshot (category GUIDs resolved to local ids). The link rows live
-// in the note's database.
+// in the note's database, and are replaced in one transaction.
 func ApplySyncNoteCategoryMapping(noteGUID string, mappingsJSON string) error {
 	note, err := GetNoteByGUID(noteGUID)
 	if err != nil {
@@ -425,15 +468,21 @@ func ApplySyncNoteCategoryMapping(noteGUID string, mappingsJSON string) error {
 	if note == nil {
 		return serr.New("note not found for category mapping sync: " + noteGUID)
 	}
-	en := noteEngine(note.IsPrivate)
+	return noteEngine(note.IsPrivate).Tx(func(tx *dbEngine) error {
+		return applySyncNoteCategoryMappingOn(tx, note.ID, mappingsJSON)
+	})
+}
 
+// applySyncNoteCategoryMappingOn replaces the note's links through en (its
+// database's open transaction).
+func applySyncNoteCategoryMappingOn(en *dbEngine, noteID int64, mappingsJSON string) error {
 	var mappings []NoteCategoryMappingSnapshot
 	if err := json.Unmarshal([]byte(mappingsJSON), &mappings); err != nil {
 		return serr.Wrap(err, "failed to parse category mapping snapshot")
 	}
 
 	// Replace all existing links for this note in its database.
-	if _, err = en.Exec(`DELETE FROM note_categories WHERE note_id = ?`, note.ID); err != nil {
+	if _, err := en.Exec(`DELETE FROM note_categories WHERE note_id = ?`, noteID); err != nil {
 		return serr.Wrap(err, "failed to clear existing note-category mappings")
 	}
 
@@ -457,9 +506,9 @@ func ApplySyncNoteCategoryMapping(noteGUID string, mappingsJSON string) error {
 			}
 		}
 
-		if _, err := en.Exec(insertQuery, note.ID, cat.ID, subcatsJSON); err != nil {
-			logger.LogErr(err, "failed to insert synced note-category mapping",
-				"note_id", note.ID, "category_guid", mapping.CategoryGUID)
+		if _, err := en.Exec(insertQuery, noteID, cat.ID, subcatsJSON); err != nil {
+			return serr.Wrap(err, "failed to insert synced note-category mapping",
+				"note_id", strconv.FormatInt(noteID, 10), "category_guid", mapping.CategoryGUID)
 		}
 	}
 
@@ -509,7 +558,10 @@ func relayChangeGUID(originChangeGUID string) string {
 // noteRelayFragment snapshots the fields a bitmask names from a note as it now
 // stands, for the change row an apply records on the way through. Body is
 // literal text with BodyIsDiff false — see the note at its call site.
-func noteRelayFragment(note *Note, bitmask int16) NoteFragment {
+//
+// en is the transaction the relay is recorded in, so the categories bit reads
+// the filing that transaction just wrote.
+func noteRelayFragment(en *dbEngine, note *Note, bitmask int16) NoteFragment {
 	fragment := NoteFragment{Bitmask: bitmask}
 	if bitmask&FragmentTitle != 0 {
 		fragment.Title = sql.NullString{String: note.Title, Valid: true}
@@ -528,7 +580,7 @@ func noteRelayFragment(note *Note, bitmask int16) NoteFragment {
 		fragment.IsPrivate = sql.NullBool{Bool: note.IsPrivate, Valid: true}
 	}
 	if bitmask&FragmentCategories != 0 {
-		fragment.Categories = note.categoriesSnapshotForRelay()
+		fragment.Categories = note.categoriesSnapshotForRelay(en)
 	}
 	return fragment
 }
@@ -538,8 +590,11 @@ func noteRelayFragment(note *Note, bitmask int16) NoteFragment {
 // than the sender's view of it. A failure leaves the field absent, which the
 // receiver reads as "this change says nothing about categories" — the safe
 // reading, since the alternative is unfiling the note.
-func (n *Note) categoriesSnapshotForRelay() sql.NullString {
-	mappingsJSON, err := noteCategoryMappingsJSON(n.ID)
+//
+// en is the note's database or its open transaction (see
+// noteCategoryMappingsJSONOn).
+func (n *Note) categoriesSnapshotForRelay(en *dbEngine) sql.NullString {
+	mappingsJSON, err := noteCategoryMappingsJSONOn(en, n.ID)
 	if err != nil {
 		logger.LogErr(err, "failed to snapshot categories for relayed change", "note_guid", n.GUID)
 		return sql.NullString{}

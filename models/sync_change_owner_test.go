@@ -140,14 +140,14 @@ func TestBackfillChangeOwners(t *testing.T) {
 	}
 	// A hard-deleted category whose create row names its owner (a spoke's
 	// push, stamped by the hub) and whose delete row does not.
-	if err := insertCategoryChange("n065-bf-c1", "n065-bf-cat", OperationCreate, sql.NullInt64{}, u); err != nil {
+	if err := insertCategoryChange(pubDB, "n065-bf-c1", "n065-bf-cat", OperationCreate, sql.NullInt64{}, u); err != nil {
 		t.Fatal(err)
 	}
-	if err := insertCategoryChange("n065-bf-c2", "n065-bf-cat", OperationDelete, sql.NullInt64{}, ""); err != nil {
+	if err := insertCategoryChange(pubDB, "n065-bf-c2", "n065-bf-cat", OperationDelete, sql.NullInt64{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	// One nobody can resolve.
-	if err := insertCategoryChange("n065-bf-c3", "n065-bf-lost", OperationDelete, sql.NullInt64{}, ""); err != nil {
+	if err := insertCategoryChange(pubDB, "n065-bf-c3", "n065-bf-lost", OperationDelete, sql.NullInt64{}, ""); err != nil {
 		t.Fatal(err)
 	}
 	// Blank every note row's owner, as an older hub left them.

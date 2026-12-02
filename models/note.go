@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/rohanthewiz/logger"
 	"github.com/rohanthewiz/serr"
 )
 
@@ -189,34 +188,41 @@ func CreateNote(input NoteInput, userGUID string) (*Note, error) {
 		VALUES (nextval('notes_id_seq'), ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
 		RETURNING ` + noteCols
 
+	// The note and its change record commit together (N-066). They were
+	// separate statements with the second one's failure only logged, so a
+	// crash or error between them left a note that never synced. Now a
+	// failure to record the change fails the create, and nothing is saved.
+	// The change-tracking rows live in the same database as the note, so
+	// private-note history stays in the encrypted database.
 	note := &Note{}
-	err := scanNoteRow(en.QueryRow(query,
-		input.GUID,
-		input.Title,
-		toNullString(input.Description),
-		toNullString(input.Body),
-		toNullString(input.Tags),
-		input.IsPrivate,
-		input.IsFlagged,
-		createdBy,
-		updatedBy,
-	), note)
+	err := en.Tx(func(tx *dbEngine) error {
+		if err := scanNoteRow(tx.QueryRow(query,
+			input.GUID,
+			input.Title,
+			toNullString(input.Description),
+			toNullString(input.Body),
+			toNullString(input.Tags),
+			input.IsPrivate,
+			input.IsFlagged,
+			createdBy,
+			updatedBy,
+		), note); err != nil {
+			return err
+		}
+		fragment := createFragmentFromInput(input, FragmentTitle|FragmentDescription|FragmentBody|FragmentTags|FragmentIsPrivate)
+		fragmentID, err := insertNoteFragment(tx, fragment)
+		if err != nil {
+			return serr.Wrap(err, "failed to record note fragment", "note_guid", input.GUID)
+		}
+		if err := insertNoteChange(tx, GenerateChangeGUID(), input.GUID, OperationCreate,
+			sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
+			return serr.Wrap(err, "failed to record note change", "note_guid", input.GUID)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	// Record change for sync (non-blocking). The change-tracking rows live
-	// in the same database as the note, so private-note history stays in
-	// the encrypted database.
-	fragment := createFragmentFromInput(input, FragmentTitle|FragmentDescription|FragmentBody|FragmentTags|FragmentIsPrivate)
-	if fragmentID, err := insertNoteFragment(en, fragment); err != nil {
-		logger.LogErr(err, "failed to record note fragment", "note_guid", input.GUID)
-	} else {
-		if err := insertNoteChange(en, GenerateChangeGUID(), input.GUID, OperationCreate, sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
-			logger.LogErr(err, "failed to record note change", "note_guid", input.GUID)
-		}
-	}
-
 	return note, nil
 }
 
@@ -466,11 +472,22 @@ func UpdateNote(id int64, input NoteInput, userGUID string) (*Note, error) {
 			    version = version + 1
 			WHERE id = ? AND created_by = ? AND deleted_at IS NULL` + versionPred
 
-		result, err := dstEngine.Exec(updateQuery, args...)
+		// The UPDATE and its change record commit together (N-066).
+		var updated int64
+		err := dstEngine.Tx(func(tx *dbEngine) error {
+			result, err := tx.Exec(updateQuery, args...)
+			if err != nil {
+				return err
+			}
+			if updated, _ = result.RowsAffected(); updated == 0 {
+				return nil // nothing written; the caller reports why below
+			}
+			return recordNoteUpdateChange(tx, existing, input, bitmask, userGUID)
+		})
 		if err != nil {
 			return nil, err
 		}
-		if n, _ := result.RowsAffected(); n == 0 {
+		if updated == 0 {
 			// Zero rows with a guard in play means the race was lost in the
 			// window between the read above and this write — rare, but the whole
 			// reason the predicate is here. Re-read to report what won; if the
@@ -486,32 +503,56 @@ func UpdateNote(id int64, input NoteInput, userGUID string) (*Note, error) {
 	} else {
 		// Privacy flip: move the note (and its category links) to the other
 		// database, preserving id/guid/created_at, then delete the original.
-		if err := moveNoteBetweenEngines(srcEngine, dstEngine, existing, input, updatedBy); err != nil {
-			return nil, serr.Wrap(err, "failed to move note between databases on privacy change")
+		// The change record goes into the destination's transaction, so the
+		// copy that lands there carries its history entry with it.
+		record := func(tx *dbEngine) error {
+			return recordNoteUpdateChange(tx, existing, input, bitmask, userGUID)
 		}
-	}
-
-	// Record the change (non-blocking) in the destination engine.
-	if bitmask != 0 {
-		fragment := createDeltaFragment(existing, input, bitmask)
-		if fragmentID, err := insertNoteFragment(dstEngine, fragment); err != nil {
-			logger.LogErr(err, "failed to record update fragment", "note_id", id)
-		} else {
-			if err := insertNoteChange(dstEngine, GenerateChangeGUID(), existing.GUID, OperationUpdate, sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
-				logger.LogErr(err, "failed to record update change", "note_id", id)
-			}
+		if err := moveNoteBetweenEngines(srcEngine, dstEngine, existing, input, updatedBy, record); err != nil {
+			return nil, serr.Wrap(err, "failed to move note between databases on privacy change")
 		}
 	}
 
 	return GetNoteByID(id, userGUID)
 }
 
+// recordNoteUpdateChange records an update's delta fragment and change row in
+// tx, the note's (destination) database. A zero bitmask records nothing.
+func recordNoteUpdateChange(tx *dbEngine, existing *Note, input NoteInput, bitmask int16, userGUID string) error {
+	if bitmask == 0 {
+		return nil
+	}
+	fragment := createDeltaFragment(existing, input, bitmask)
+	fragmentID, err := insertNoteFragment(tx, fragment)
+	if err != nil {
+		return serr.Wrap(err, "failed to record update fragment", "note_id", strconv.FormatInt(existing.ID, 10))
+	}
+	if err := insertNoteChange(tx, GenerateChangeGUID(), existing.GUID, OperationUpdate,
+		sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
+		return serr.Wrap(err, "failed to record update change", "note_id", strconv.FormatInt(existing.ID, 10))
+	}
+	return nil
+}
+
 // moveNoteBetweenEngines relocates a note from src to dst when its privacy
 // changes. The id, guid, created_by, and created_at are preserved so
 // external references and ordering survive the move; updated_at/authored_at
 // advance to now, and is_private takes the new value. note_categories rows
-// follow the note.
-func moveNoteBetweenEngines(src, dst *dbEngine, existing *Note, input NoteInput, updatedBy sql.NullString) error {
+// follow the note. record, when non-nil, writes the move's change rows into
+// dst's transaction.
+//
+// The two databases cannot share a transaction, so the move is two, in an
+// order that makes a crash between them recoverable:
+//
+//	dst tx: insert note (version+1), copy links, change rows ── commit
+//	src tx: delete links, delete note                        ── commit
+//
+// After the first commit the note exists in both databases, and the dst
+// copy has the higher version. repairNotesInBothDatabases, run at open,
+// finishes such a move by keeping the higher version. Deleting from src
+// first would instead risk a crash that leaves the note in neither.
+func moveNoteBetweenEngines(src, dst *dbEngine, existing *Note, input NoteInput, updatedBy sql.NullString,
+	record func(tx *dbEngine) error) error {
 	now := time.Now().UTC()
 
 	// The version follows the note across the move and advances by one, exactly
@@ -523,43 +564,64 @@ func moveNoteBetweenEngines(src, dst *dbEngine, existing *Note, input NoteInput,
 		                   created_by, updated_by, created_at, updated_at, authored_at, synced_at, deleted_at, version)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
-	_, err := dst.Exec(insertQuery,
-		existing.ID,
-		existing.GUID,
-		input.Title,
-		toNullString(input.Description),
-		toNullString(input.Body),
-		toNullString(input.Tags),
-		input.IsPrivate,
-		input.IsFlagged,
-		existing.CreatedBy,
-		updatedBy,
-		existing.CreatedAt,
-		now,
-		now,
-		existing.SyncedAt,
-		existing.DeletedAt,
-		existing.Version+1,
-	)
+	err := dst.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(insertQuery,
+			existing.ID,
+			existing.GUID,
+			input.Title,
+			toNullString(input.Description),
+			toNullString(input.Body),
+			toNullString(input.Tags),
+			input.IsPrivate,
+			input.IsFlagged,
+			existing.CreatedBy,
+			updatedBy,
+			existing.CreatedAt,
+			now,
+			now,
+			existing.SyncedAt,
+			existing.DeletedAt,
+			existing.Version+1,
+		); err != nil {
+			return serr.Wrap(err, "failed to insert note into destination database")
+		}
+		// Links are copied inside the transaction now: a failure here fails
+		// the move rather than (as before) leaving the note unfiled in its
+		// new database with a log line.
+		if err := copyNoteCategories(src, tx, existing.ID); err != nil {
+			return serr.Wrap(err, "failed to copy note category links")
+		}
+		if record != nil {
+			return record(tx)
+		}
+		return nil
+	})
 	if err != nil {
-		return serr.Wrap(err, "failed to insert note into destination database")
+		return err
 	}
-
-	// Move category links: copy then delete. Best-effort logging on the
-	// copy so a link hiccup doesn't strand the note.
-	if err := moveNoteCategories(src, dst, existing.ID); err != nil {
-		logger.LogErr(err, "failed to move note category links", "note_id", existing.ID)
-	}
-
-	if _, err := src.Exec(`DELETE FROM notes WHERE id = ?`, existing.ID); err != nil {
-		return serr.Wrap(err, "failed to delete note from source database after move")
-	}
-	return nil
+	return removeNoteFromEngine(src, existing.ID)
 }
 
-// moveNoteCategories copies a note's note_categories rows from src to dst
-// and removes them from src. Used by the privacy-flip move.
-func moveNoteCategories(src, dst *dbEngine, noteID int64) error {
+// removeNoteFromEngine deletes a note row and its category links from one
+// database, in one transaction: the second half of a privacy move, and what
+// repairNotesInBothDatabases runs on the stale copy.
+func removeNoteFromEngine(en *dbEngine, noteID int64) error {
+	return en.Tx(func(tx *dbEngine) error {
+		if _, err := tx.Exec(`DELETE FROM note_categories WHERE note_id = ?`, noteID); err != nil {
+			return serr.Wrap(err, "failed to delete note category links from the source database")
+		}
+		if _, err := tx.Exec(`DELETE FROM notes WHERE id = ?`, noteID); err != nil {
+			return serr.Wrap(err, "failed to delete note from source database after move")
+		}
+		return nil
+	})
+}
+
+// copyNoteCategories copies a note's note_categories rows from src to dst
+// (normally dst's open transaction). The source rows are removed afterwards
+// by removeNoteFromEngine, once the destination has committed. Used by the
+// privacy-flip move.
+func copyNoteCategories(src, dst *dbEngine, noteID int64) error {
 	rows, err := src.Query(`SELECT note_id, category_id, subcategories, created_at FROM note_categories WHERE note_id = ?`, noteID)
 	if err != nil {
 		return err
@@ -592,9 +654,6 @@ func moveNoteCategories(src, dst *dbEngine, noteID int64) error {
 			return err
 		}
 	}
-	if _, err := src.Exec(`DELETE FROM note_categories WHERE note_id = ?`, noteID); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -614,22 +673,29 @@ func DeleteNote(id int64, userGUID string) (bool, error) {
 	// The version advances on delete too. A soft delete is a change to the note
 	// like any other, and an editor that has the note open must not be able to
 	// resurrect it by saving a version that predates the deletion.
-	result, err := en.Exec(`
-		UPDATE notes SET deleted_at = CURRENT_TIMESTAMP, version = version + 1
-		WHERE id = ? AND created_by = ? AND deleted_at IS NULL`, id, userGUID)
+	// The delete and its change record commit together (N-066).
+	deleted := false
+	err = en.Tx(func(tx *dbEngine) error {
+		result, err := tx.Exec(`
+			UPDATE notes SET deleted_at = CURRENT_TIMESTAMP, version = version + 1
+			WHERE id = ? AND created_by = ? AND deleted_at IS NULL`, id, userGUID)
+		if err != nil {
+			return err
+		}
+		if n, _ := result.RowsAffected(); n == 0 {
+			return nil
+		}
+		deleted = true
+		// Delete has no fragment.
+		if err := insertNoteChange(tx, GenerateChangeGUID(), existing.GUID, OperationDelete, sql.NullInt64{}, userGUID); err != nil {
+			return serr.Wrap(err, "failed to record delete change", "note_id", strconv.FormatInt(id, 10))
+		}
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	if n, _ := result.RowsAffected(); n == 0 {
-		return false, nil
-	}
-
-	// Record change for sync (non-blocking). Delete has no fragment.
-	if err := insertNoteChange(en, GenerateChangeGUID(), existing.GUID, OperationDelete, sql.NullInt64{}, userGUID); err != nil {
-		logger.LogErr(err, "failed to record delete change", "note_id", id)
-	}
-
-	return true, nil
+	return deleted, nil
 }
 
 // HardDeleteNote permanently removes a note. Since a note lives in only

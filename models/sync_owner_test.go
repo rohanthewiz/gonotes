@@ -185,7 +185,7 @@ func TestCompactionRecordsTheItemsOwner(t *testing.T) {
 		t.Fatalf("CreateCategory: %v", err)
 	}
 	// An ownerless update, as an older hub recorded its relays.
-	if err := insertCategoryChange("old-relay", cat.GUID, OperationUpdate, sql.NullInt64{}, ""); err != nil {
+	if err := insertCategoryChange(pubDB, "old-relay", cat.GUID, OperationUpdate, sql.NullInt64{}, ""); err != nil {
 		t.Fatalf("insertCategoryChange: %v", err)
 	}
 	if _, err := CompactPendingChanges("peer-x", ""); err != nil {

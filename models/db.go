@@ -182,6 +182,12 @@ func openDatabases(pubPath, privPath string) error {
 		return serr.Wrap(err, "failed to create private-only schema")
 	}
 
+	// A privacy move interrupted between its two databases' commits leaves
+	// the note in both; keep the copy the move wrote (note_move_repair.go).
+	if _, err := repairNotesInBothDatabases(); err != nil {
+		logger.LogErr(err, "failed to repair notes found in both databases")
+	}
+
 	// Change rows recorded before they carried an owner get one now, since
 	// a hub serves each user its changes by that column (see
 	// sync_change_owner.go). Logged, not fatal: an unfilled row is served

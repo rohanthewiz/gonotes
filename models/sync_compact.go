@@ -619,7 +619,7 @@ func compactCategoryGroupAs(categoryGUID string, grp []CategoryChange, plan grou
 			bitmask = allCategoryFragmentBits
 		}
 		fragment := categorySnapshotFragment(category, bitmask)
-		id, err := insertCategoryFragment(fragment)
+		id, err := insertCategoryFragment(pubDB, fragment)
 		if err != nil {
 			return false, serr.Wrap(err, "failed to insert compacted category fragment")
 		}

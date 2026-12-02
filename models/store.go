@@ -58,6 +58,81 @@ type dbEngine struct {
 	// encrypted records whether this engine's WAL is key-encrypted at
 	// rest — surfaced for logging/status, not used in the hot path.
 	encrypted bool
+
+	// sess is set only on the copy of an engine that Tx hands its callback:
+	// statements then run inside that session's open transaction instead of
+	// autocommitting. nil on the engines everything else uses.
+	sess *bsql.Session
+}
+
+// run executes one statement: inside the open transaction when this is a Tx
+// copy, autocommitted otherwise. Exec, Query and QueryRow all go through it,
+// so every helper that takes a *dbEngine works inside a transaction unchanged.
+func (en *dbEngine) run(query string, args []any) (*bsql.Result, error) {
+	if en.sess != nil {
+		return en.sess.Exec(query, args...)
+	}
+	return en.db.Exec(query, args...)
+}
+
+// Tx runs fn inside one transaction on this engine: every statement fn issues
+// through tx commits together, or none does.
+//
+//	en.Tx(func(tx *dbEngine) error {
+//	    insert note        ─┐
+//	    insert fragment     ├─ one WAL commit, one fsync
+//	    insert change row  ─┘
+//	})
+//
+// Before this, each of those was its own autocommitted statement, and a
+// crash or error between them left an edit with no change row: saved here,
+// never synced (N-066). It also turns three fsyncs into one.
+//
+// Rules for fn, and why:
+//   - Write to THIS engine only through tx. bytdb's writer lock is held from
+//     BEGIN to COMMIT and is not reentrant: a write through the plain
+//     engine (pubDB, privDB, or a helper that reaches for them) from inside
+//     fn is refused by bytdb as a deadlock, which fails the transaction.
+//     Writing to the OTHER engine is allowed, but is not part of this
+//     transaction.
+//   - Reads that must see fn's own writes go through tx. A read through the
+//     plain engine sees the last commit, not the open transaction.
+//   - Return an error to roll everything back. A statement that failed
+//     inside fn leaves the session in its failed state, so even if fn
+//     swallowed that error the commit is refused and Tx reports it.
+//
+// Called on a Tx copy it simply runs fn in the open transaction, so helpers
+// that open their own transaction compose with callers that already have one.
+func (en *dbEngine) Tx(fn func(tx *dbEngine) error) (err error) {
+	if en.sess != nil {
+		return fn(en)
+	}
+	s := en.db.NewSession()
+	if _, err := s.Exec("BEGIN"); err != nil {
+		_ = s.Close()
+		return serr.Wrap(err, "failed to begin a transaction")
+	}
+	tx := &dbEngine{eng: en.eng, db: en.db, encrypted: en.encrypted, sess: s}
+
+	// Close rolls back whatever is still open: an error, a panic in fn, or a
+	// commit that did not happen. After a successful COMMIT there is nothing
+	// left for it to undo.
+	defer func() {
+		if cerr := s.Close(); cerr != nil && err == nil {
+			err = serr.Wrap(cerr, "failed to close a transaction")
+		}
+	}()
+
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if s.Status() == bsql.TxFailed {
+		return serr.New("a statement in the transaction failed; it was rolled back")
+	}
+	if _, err := s.Exec("COMMIT"); err != nil {
+		return serr.Wrap(err, "failed to commit a transaction")
+	}
+	return nil
 }
 
 // openEngine opens (creating if absent) a bytdb database at path. When
@@ -122,7 +197,7 @@ func (en *dbEngine) Exec(query string, args ...any) (execResult, error) {
 	if err != nil {
 		return execResult{}, err
 	}
-	res, err := en.db.Exec(rebind(query), ua...)
+	res, err := en.run(rebind(query), ua)
 	if err != nil {
 		return execResult{}, err
 	}
@@ -142,7 +217,7 @@ func (en *dbEngine) Query(query string, args ...any) (*shimRows, error) {
 	if err != nil {
 		return nil, err
 	}
-	res, err := en.db.Exec(rebind(query), ua...)
+	res, err := en.run(rebind(query), ua)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +232,7 @@ func (en *dbEngine) QueryRow(query string, args ...any) *shimRow {
 	if err != nil {
 		return &shimRow{err: err}
 	}
-	res, err := en.db.Exec(rebind(query), ua...)
+	res, err := en.run(rebind(query), ua)
 	if err != nil {
 		return &shimRow{err: err}
 	}

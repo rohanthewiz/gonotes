@@ -36,7 +36,7 @@ with every item's premise re-checked against the code at `e0c2a39`.
 - Open, Validate and Roadmap stay in ID order. Edit an item's text in place
   when its premise changes; keep its ID and `raised`.
 
-**Next ID:** N-092
+**Next ID:** N-093
 
 ## Open
 
@@ -47,18 +47,6 @@ and are under Closed. The rest are in suggested order: data safety first,
 then performance, then usability.
 Unless an item says "confirmed", its premise was established by reading the
 code and has not been reproduced at runtime; re-check it when picking it up.
-
-- **N-066** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  No write is atomic across its statements. A note write and its change-log
-  row are separate autocommit statements with the second one's failure only
-  logged (`models/note.go`), so a crash or error between them leaves an edit
-  that never syncs. Sync apply has the same shape (note row, relay row, peer
-  mark), and the privacy move inserts into one database and deletes from
-  the other, so a crash leaves the note in both. bytdb offers transactions
-  (`Engine.WriteTxn`, or a `sql.Session` with BEGIN/COMMIT); give `dbEngine`
-  a `Tx` helper, wrap each per-engine sequence, and add a startup repair for
-  a note id present in both databases. Also cuts fsyncs per pulled page by
-  about two orders of magnitude (each statement fsyncs under SyncAlways).
 
 - **N-068** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   A session that expires mid-edit loses the edit. Web: any 401, including
@@ -230,6 +218,16 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   divergence is invisible to it. (The empty-body 401 retry that was listed
   here is fixed; see N-060.)
 
+- **N-092** · raised `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` · value low
+  What N-066 left non-atomic. A subcategory rename rewrites the category
+  and then every note's links, each note with its own mapping change
+  recorded non-blocking (`subcategory_rename.go`), so a failure part-way
+  leaves some notes renamed and unrecorded. And a pulled page commits once
+  per applied change plus once per peer mark, so a 100-change page is
+  about 200 fsyncs; one transaction per database per page would need the
+  transaction threaded through conflict detection and every apply, which
+  read through the plain engines today. Neither has been seen to matter.
+
 ## Validate
 
 Items whose remaining work is purely testing: hand checks in a real terminal
@@ -313,6 +311,35 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-066** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` — No write was atomic across its
+  statements. Done:
+  - **`dbEngine.Tx`** (`models/store.go`): statements run through a bytdb
+    SQL `Session` between BEGIN and COMMIT; an error, a panic or a failed
+    statement (even one fn ignored) rolls everything back; a nested `Tx`
+    joins the open one. bytdb refuses a write through the plain engine
+    from inside its own transaction as a deadlock, so a missed path fails
+    loudly rather than hanging.
+  - **Wrapped**, each with its change rows, which now fail the write
+    instead of being logged: `CreateNote`, `UpdateNote`, `DeleteNote`,
+    category create, update and delete, link edits (add, update, remove,
+    `SetNoteCategories`), and every `ApplySync*` (row, filing, relay).
+    Helpers that wrote through `pubDB` take an engine
+    (`insertCategoryFragment`, `insertCategoryChange`, the `record*`
+    functions), and relay snapshots read links through the transaction
+    (`noteCategoryMappingsJSONOn`).
+  - **Privacy moves** commit the destination (note version+1, links,
+    change rows) before removing the source copy
+    (`removeNoteFromEngine`); `repairNotesInBothDatabases` runs at open and
+    keeps the higher-version copy (private on a full tie).
+  - Not done: the peer mark after a pulled change stays its own commit (a
+    crash between costs one redundant push the hub skips by GUID), and
+    pages are not one transaction (N-092).
+  Tests: `models/tx_test.go` (commit, rollback, swallowed failure, nested,
+  the reentrancy refusal; the both-databases repair). The full suite and
+  the N-064/N-065 hub-and-spokes runs pass with no deadlock or rollback
+  in any log.
 
 - **N-089** · raised `2026-1201-1908-n059-sync-retry-resend` · closed
   2026-12-01, `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` — Two gaps where N-059's repairs met conflict
