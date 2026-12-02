@@ -37,9 +37,11 @@ type SyncConflict struct {
 }
 
 // DetectNoteConflict returns the most recent pending local (non-sync)
-// change for the note the remote change targets, or nil if none.
-func DetectNoteConflict(remoteChange SyncChange) (*NoteChange, error) {
-	pending, err := GetPendingNoteChanges(remoteChange.EntityGUID)
+// change for the note the remote change targets, or nil if none. peerID is
+// the hub: a change already sent to it is not pending, and is not a
+// conflict (see GetPendingNoteChanges).
+func DetectNoteConflict(peerID string, remoteChange SyncChange) (*NoteChange, error) {
+	pending, err := GetPendingNoteChanges(peerID, remoteChange.EntityGUID)
 	if err != nil {
 		return nil, serr.Wrap(err, "failed to check pending note changes")
 	}
@@ -51,8 +53,9 @@ func DetectNoteConflict(remoteChange SyncChange) (*NoteChange, error) {
 
 // DetectCategoryConflict returns the most recent pending local (non-sync)
 // change for the category the remote change targets, or nil if none.
-func DetectCategoryConflict(remoteChange SyncChange) (*CategoryChange, error) {
-	pending, err := GetPendingCategoryChanges(remoteChange.EntityGUID)
+// peerID as for DetectNoteConflict.
+func DetectCategoryConflict(peerID string, remoteChange SyncChange) (*CategoryChange, error) {
+	pending, err := GetPendingCategoryChanges(peerID, remoteChange.EntityGUID)
 	if err != nil {
 		return nil, serr.Wrap(err, "failed to check pending category changes")
 	}
@@ -168,13 +171,18 @@ func remapNoteCategoriesInEngine(en *dbEngine, localID, remoteID int64) error {
 
 // InsertSyncConflict logs a conflict to sync_conflicts (public database).
 // Errors are logged, never propagated — logging must not block sync.
+//
+// The log records which fields each side touched, never their values (see
+// conflictLogEntry): it lives in the public database, which is not
+// encrypted, and a change to a private note carries that note's title and
+// body.
 func InsertSyncConflict(entityType, entityGUID string, local, remote SyncChange, resolution string) {
-	localJSON, err := json.Marshal(local)
+	localJSON, err := json.Marshal(conflictLogEntry(local))
 	if err != nil {
 		logger.LogErr(err, "failed to marshal local change for conflict log")
 		localJSON = []byte("{}")
 	}
-	remoteJSON, err := json.Marshal(remote)
+	remoteJSON, err := json.Marshal(conflictLogEntry(remote))
 	if err != nil {
 		logger.LogErr(err, "failed to marshal remote change for conflict log")
 		remoteJSON = []byte("{}")
@@ -192,16 +200,27 @@ func InsertSyncConflict(entityType, entityGUID string, local, remote SyncChange,
 }
 
 // GetPendingNoteChanges returns local (non-sync) changes for a note that
-// have not been pushed, across both note databases, oldest first.
-func GetPendingNoteChanges(entityGUID string) ([]NoteChange, error) {
+// have not been pushed to peerID (the hub), across both note databases,
+// oldest first.
+//
+// "Not pushed" is the point. Without it every change this spoke ever made
+// to the note counted, so once a note had been edited here at all, each
+// edit pulled for it afterwards was handled as a conflict: compared by
+// authored_at, where clock skew between machines could throw away a later
+// edit, and written to the conflict log (N-063). An edit the hub already
+// has cannot conflict with one the hub sends: the hub applied it first.
+// An empty peerID keeps the unfiltered reading.
+func GetPendingNoteChanges(peerID, entityGUID string) ([]NoteChange, error) {
 	query := `
 		SELECT id, guid, note_guid, operation, note_fragment_id, change_user, created_at
 		FROM note_changes
-		WHERE note_guid = ? AND operation != ?
+		WHERE note_guid = ? AND operation != ? AND id NOT IN (
+			SELECT note_change_id FROM note_change_sync_peers WHERE peer_id = ?
+		)
 		ORDER BY created_at ASC
 	`
 	changes, err := queryBothNotes(func(en *dbEngine) ([]NoteChange, error) {
-		rows, err := en.Query(query, entityGUID, OperationSync)
+		rows, err := en.Query(query, entityGUID, OperationSync, peerID)
 		if err != nil {
 			return nil, serr.Wrap(err, "failed to query pending note changes")
 		}
@@ -224,15 +243,18 @@ func GetPendingNoteChanges(entityGUID string) ([]NoteChange, error) {
 }
 
 // GetPendingCategoryChanges returns local (non-sync) changes for a category
-// (public database), oldest first.
-func GetPendingCategoryChanges(entityGUID string) ([]CategoryChange, error) {
+// (public database) not yet pushed to peerID, oldest first. See
+// GetPendingNoteChanges for why the filter matters.
+func GetPendingCategoryChanges(peerID, entityGUID string) ([]CategoryChange, error) {
 	query := `
 		SELECT id, guid, category_guid, operation, category_fragment_id, change_user, created_at
 		FROM category_changes
-		WHERE category_guid = ? AND operation != ?
+		WHERE category_guid = ? AND operation != ? AND id NOT IN (
+			SELECT category_change_id FROM category_change_sync_peers WHERE peer_id = ?
+		)
 		ORDER BY created_at ASC
 	`
-	rows, err := pubDB.Query(query, entityGUID, OperationSync)
+	rows, err := pubDB.Query(query, entityGUID, OperationSync, peerID)
 	if err != nil {
 		return nil, serr.Wrap(err, "failed to query pending category changes")
 	}
@@ -250,4 +272,107 @@ func GetPendingCategoryChanges(entityGUID string) ([]CategoryChange, error) {
 		return nil, serr.Wrap(err, "error iterating pending category changes")
 	}
 	return changes, nil
+}
+
+// ----------------------------------------------------------------------------
+// What the conflict log keeps
+// ----------------------------------------------------------------------------
+
+// conflictLogFields is what the log keeps of a change's fragment: which
+// fields it claimed, not what they said.
+type conflictLogFields struct {
+	Bitmask    int16 `json:"bitmask"`
+	BodyIsDiff bool  `json:"body_is_diff,omitempty"`
+}
+
+// conflictLogChange is a SyncChange as the conflict log stores it. The
+// fragment is reduced to its field list under a key of its own
+// ("fragment_fields", not "fragment"), which is also how scrubSyncConflictLog
+// tells a row it has already reduced from one it has not.
+type conflictLogChange struct {
+	GUID           string             `json:"guid"`
+	EntityType     string             `json:"entity_type"`
+	EntityGUID     string             `json:"entity_guid"`
+	Operation      int32              `json:"operation"`
+	FragmentFields *conflictLogFields `json:"fragment_fields,omitempty"`
+	AuthoredAt     time.Time          `json:"authored_at"`
+	User           string             `json:"user,omitempty"`
+	CreatedAt      time.Time          `json:"created_at"`
+}
+
+// conflictLogEntry reduces a change to what the conflict log keeps. The
+// fragment may be a typed output struct (in process) or a decoded JSON map
+// (pulled), so its field list is read by round-tripping through JSON, which
+// both shapes share: note and category fragments both name it "bitmask".
+func conflictLogEntry(c SyncChange) conflictLogChange {
+	out := conflictLogChange{
+		GUID: c.GUID, EntityType: c.EntityType, EntityGUID: c.EntityGUID, Operation: c.Operation,
+		AuthoredAt: c.AuthoredAt, User: c.User, CreatedAt: c.CreatedAt,
+	}
+	if c.Fragment == nil {
+		return out
+	}
+	var f conflictLogFields
+	if raw, err := json.Marshal(c.Fragment); err == nil && json.Unmarshal(raw, &f) == nil {
+		out.FragmentFields = &f
+	}
+	return out
+}
+
+// scrubSyncConflictLog rewrites conflict log rows written before the log
+// stopped keeping field values, reducing each side to its field list. Those
+// rows held whole pulled changes, private notes' titles and bodies
+// included, in the unencrypted public database (N-063).
+//
+// It runs at open. The LIKE matches only rows that still have a "fragment"
+// key (a reduced row's key is "fragment_fields"), so once a database is
+// clean the pass reads nothing. A row that will not parse is emptied to
+// "{}" rather than left as it was: it may hold note text, and the audit log
+// is the less valuable of the two to lose.
+func scrubSyncConflictLog() (int, error) {
+	rows, err := pubDB.Query(`SELECT id, local_change, remote_change FROM sync_conflicts
+		WHERE local_change LIKE '%"fragment":%' OR remote_change LIKE '%"fragment":%'`)
+	if err != nil {
+		return 0, serr.Wrap(err, "failed to read the sync conflict log")
+	}
+	type row struct {
+		id            int64
+		local, remote sql.NullString
+	}
+	var todo []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.local, &r.remote); err != nil {
+			rows.Close()
+			return 0, serr.Wrap(err, "failed to scan a sync conflict row")
+		}
+		todo = append(todo, r)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return 0, serr.Wrap(err, "failed to read the sync conflict log")
+	}
+
+	reduce := func(s sql.NullString) string {
+		var c SyncChange
+		if !s.Valid || json.Unmarshal([]byte(s.String), &c) != nil {
+			return "{}"
+		}
+		out, err := json.Marshal(conflictLogEntry(c))
+		if err != nil {
+			return "{}"
+		}
+		return string(out)
+	}
+	for _, r := range todo {
+		if _, err := pubDB.Exec(`UPDATE sync_conflicts SET local_change = ?, remote_change = ? WHERE id = ?`,
+			reduce(r.local), reduce(r.remote), r.id); err != nil {
+			return 0, serr.Wrap(err, "failed to scrub a sync conflict row")
+		}
+	}
+	if len(todo) > 0 {
+		logger.Info("Removed note content from the sync conflict log", "rows", len(todo))
+	}
+	return len(todo), nil
 }

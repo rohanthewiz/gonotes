@@ -1277,7 +1277,7 @@ func (sc *SyncClient) applyChangeWithConflictDetection(change SyncChange) error 
 	// Check for conflicts based on entity type
 	switch change.EntityType {
 	case "note":
-		localChange, err := DetectNoteConflict(change)
+		localChange, err := DetectNoteConflict(sc.peerID, change)
 		if err != nil {
 			return serr.Wrap(err, "conflict detection failed for note")
 		}
@@ -1300,7 +1300,7 @@ func (sc *SyncClient) applyChangeWithConflictDetection(change SyncChange) error 
 		}
 
 	case "category":
-		localChange, err := DetectCategoryConflict(change)
+		localChange, err := DetectCategoryConflict(sc.peerID, change)
 		if err != nil {
 			return serr.Wrap(err, "conflict detection failed for category")
 		}

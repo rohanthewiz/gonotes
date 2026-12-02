@@ -48,16 +48,6 @@ then performance, then usability.
 Unless an item says "confirmed", its premise was established by reading the
 code and has not been reproduced at runtime; re-check it when picking it up.
 
-- **N-063** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  Conflict detection counts changes that were already pushed.
-  `GetPendingNoteChanges` (`models/sync_conflict.go`) has no sync-marker
-  filter, so every pulled edit to a note this spoke ever edited is treated
-  as a conflict and put through LWW, where clock skew can discard a
-  legitimate later edit. Each one also writes a `sync_conflicts` row holding
-  the full remote change, body included, into the public (unencrypted)
-  database, so private note text lands in plaintext there. Add the
-  not-yet-sent filter, and keep bodies out of the conflict log.
-
 - **N-066** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   No write is atomic across its statements. A note write and its change-log
   row are separate autocommit statements with the second one's failure only
@@ -335,6 +325,24 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-063** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-01, `2026-1201-2338-n064-n065-n063-sync-ownership` — Conflict detection counted local changes the
+  hub already had, so every pulled edit to a note edited here at any time
+  went through last-writer-wins (a behind clock could discard the later
+  edit) and into the conflict log, which kept the whole remote change,
+  private note text included, in the unencrypted public database. Done:
+  - **Pending means unsent.** `GetPendingNoteChanges` and
+    `GetPendingCategoryChanges` take the hub's peer id and skip changes
+    already marked delivered to it; `DetectNoteConflict` /
+    `DetectCategoryConflict` pass it.
+  - **The log keeps field lists, not text.** `InsertSyncConflict` writes
+    each side as `conflictLogEntry`: identity, operation, times, user and
+    `fragment_fields` (the bitmask). `scrubSyncConflictLog` reduces older
+    rows at every open (a `LIKE` on the old `"fragment":` key, so a clean
+    database costs one empty query); an unparsable row is emptied to `{}`.
+  Tests: `models/sync_conflict_pending_test.go`. Without the filter, a
+  pulled edit against an already-pushed create loses to it and is logged.
 
 - **N-065** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-01, `2026-1201-2338-n064-n065-n063-sync-ownership` — The hub's user-scoped pull joined each

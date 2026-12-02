@@ -189,6 +189,11 @@ func openDatabases(pubPath, privPath string) error {
 	if _, err := backfillChangeOwners(); err != nil {
 		logger.LogErr(err, "failed to fill in owners on older change rows")
 	}
+	// The conflict log once kept whole pulled changes, note text included,
+	// in this unencrypted database; reduce those rows (sync_conflict.go).
+	if _, err := scrubSyncConflictLog(); err != nil {
+		logger.LogErr(err, "failed to remove note content from the sync conflict log")
+	}
 
 	logger.Info("Databases initialized",
 		"public", pubPath, "private", privPath, "private_encrypted", privDB.encrypted)
