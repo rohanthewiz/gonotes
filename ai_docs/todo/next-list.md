@@ -36,7 +36,7 @@ with every item's premise re-checked against the code at `e0c2a39`.
 - Open, Validate and Roadmap stay in ID order. Edit an item's text in place
   when its premise changes; keep its ID and `raised`.
 
-**Next ID:** N-088
+**Next ID:** N-090
 
 ## Open
 
@@ -47,21 +47,6 @@ and are under Closed. The rest are in suggested order: data safety first,
 then performance, then usability.
 Unless an item says "confirmed", its premise was established by reading the
 code and has not been reproduced at runtime; re-check it when picking it up.
-
-- **N-059** · raised `2026-1118-1516-reliability-perf-usability-review` · value high
-  A sync cycle still treats changes that did not land as delivered. Push:
-  `pushBatch` (`models/sync_client.go`) marks the whole batch delivered,
-  including what the hub rejected, so a rejected edit is never retried and
-  later body diffs build on text the hub lacks. Since N-060 the rejections
-  are at least visible (status `push_rejected` / `push_rejections`, the web
-  and TUI sync summaries, an error log line each), and the marking is a
-  documented choice: retrying everything forever would let a few permanently
-  refused changes be re-sent indefinitely. What is left: have the hub say
-  whether a rejection is transient or permanent, retry the transient ones,
-  and give a permanent one somewhere to go (a "needs attention" list, or a
-  full-snapshot resend). Pull has the mirror problem: an apply error is
-  logged and the page is still acknowledged, with `last_error` empty; do not
-  ack a page with transient failures.
 
 - **N-062** · raised `2026-1118-1516-reliability-perf-usability-review` · value high
   A conflict's losing edit is still pushed. When a pull resolves a conflict
@@ -295,6 +280,27 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   divergence is invisible to it. (The empty-body 401 retry that was listed
   here is fixed; see N-060.)
 
+- **N-088** · raised `2026-1201-1908-n059-sync-retry-resend` · value medium
+  Items sync parked as needing attention (N-059) cannot be seen in full or
+  dismissed from either UI. The status carries `attention` (title,
+  direction, reason, first 20) and `POST /api/v1/sync/control/attention/dismiss`
+  clears one or all, but the web banner and the TUI only name one item by
+  title or give a count, and the banner shows only when sync is due. Wanted:
+  a list (web sync panel, TUI sync dialog) with the reason, a way to open
+  the note, and Dismiss.
+
+- **N-089** · raised `2026-1201-1908-n059-sync-retry-resend` · value low
+  Two gaps in N-059's repairs, both where they meet conflict handling
+  (N-062, N-063). A pulled change parked because the item had local edits
+  waiting is not retried once those edits are pushed, when the hub's copy
+  could then be applied safely; it stays parked until a later hub change
+  to the item applies or someone dismisses it. And a queued resend is not
+  a "pending local change" to `DetectNoteConflict`, so a pull between a
+  refusal and its resend (only when that cycle stopped early) applies the
+  remote change without the last-writer-wins comparison; the resend then
+  carries the merged state, so the two sides converge, but an older remote
+  edit can win over the refused local one.
+
 ## Validate
 
 Items whose remaining work is purely testing: hand checks in a real terminal
@@ -359,6 +365,50 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-059** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-01, `2026-1201-1908-n059-sync-retry-resend` — A sync cycle treated changes that did not land as
+  delivered: push marked a refused change delivered, pull acknowledged a page
+  whose changes failed to apply, with `last_error` empty. Done:
+  - **The hub says whether to retry.** `SyncPushRejection.Retry`. The apply
+    path marks failures that are the change's own fault
+    (`permanentApplyErr`, `models/sync_refusal.go`: a diff that will not
+    patch, an update to a missing note, an undecodable fragment, an unknown
+    operation); everything else, i.e. storage errors, is retryable. With
+    `hold_after_refusal` on the request (opt-in, so older spokes keep their
+    behaviour) the hub refuses an item's later changes in the same push
+    after one is refused, with the same `Retry`, which keeps a retried
+    change from landing after its successors. The push loop moved into
+    `models.ApplyPushedChanges`.
+  - **The spoke settles each refused item** (`settlePushBatch`): `Retry`
+    leaves its changes pending and ends the push for this cycle; anything
+    else, or `maxSyncAttempts` (3) cycles of `Retry`, marks them delivered
+    and queues a full-snapshot resend, operation 9 built from disk when it
+    is sent (`buildResendChange`), which also supersedes the item's later
+    unsent changes. A resend the hub refuses too parks the item.
+  - **Somewhere to go.** `sync_issues` (public DB, per item and direction:
+    `retry`, `resend`, `attention`; `models/sync_issues.go`). The status
+    gains `push_retrying`, `pull_retrying`, `needs_attention` and
+    `attention` (titles, reasons); pending counts queued resends; TUI and
+    web summaries name what is unresolved instead of the raw refusal count
+    (`sync.js?v=6`). `POST /api/v1/sync/control/attention/dismiss` clears
+    parked items (no UI yet: N-088).
+  - **Pull.** A transient apply failure stops the pull and fails the cycle
+    (so `last_error` says why) without acknowledging the page, up to
+    `maxSyncAttempts`; a permanent one is repaired from the hub's
+    `/sync/snapshot` copy unless the item has local edits waiting, else
+    parked. A page from an older hub (marked on serve) is settled at once.
+  - Found on the way: `ApplySyncCategoryUpdate` reported success for a
+    category the receiver did not have, recording a relay for an edit that
+    landed nowhere; now a permanent refusal (a resend creates it).
+  Tests: `models/sync_client_push_test.go` (resend in full, retry then land,
+  give up after the cap with a bounded request count, park and dismiss),
+  `models/sync_issues_test.go` (hub classification and hold-back, category
+  update, pull not acknowledged then settled, repaired from the hub's copy,
+  parked with local edits, older hub), `tui/sync_test.go`,
+  `web/api/sync_control_test.go`. Mutations (pull acks on a transient
+  failure, no resends, transient refusals marked, diff failure unmarked)
+  each fail at least one. Not run against a live hub and spoke pair.
 
 - **N-061** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-11-18, `2026-1118-1516-reliability-perf-usability-review` — TUI saves that half-succeeded did quiet
