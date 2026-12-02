@@ -2023,14 +2023,49 @@
   // preview was never written, and the pane silently kept the previous
   // note's content. Never unsanitized HTML: without DOMPurify, marked's
   // output is not used at all.
+  // NOTE_SANITIZE_CONFIG is what a note body may contain once rendered
+  // (N-077). Narrower than DOMPurify's defaults in two ways:
+  //
+  //   SANITIZE_NAMED_PROPS  prefixes every id and name with "user-content-".
+  //                         The body sits in the app's own document, and an
+  //                         element there with id="edit-title" or
+  //                         "modal-confirm" could take over a lookup the app
+  //                         makes by that id. ('id' used to be added to the
+  //                         allowed attributes on purpose; nothing needs it:
+  //                         mermaid finds its blocks by class.)
+  //   FORBID_TAGS           no form controls. A note is read, not filled in,
+  //                         and a form in the preview could pose as part of
+  //                         the app. Task-list checkboxes are the exception,
+  //                         kept by the hook below, disabled.
+  const NOTE_SANITIZE_CONFIG = {
+    ADD_ATTR: ['class', 'data-note-guid'],
+    ADD_TAGS: ['div', 'a'],
+    SANITIZE_NAMED_PROPS: true,
+    FORBID_TAGS: ['form', 'button', 'select', 'option', 'optgroup', 'textarea', 'fieldset', 'legend', 'label', 'datalist', 'output'],
+  };
+  let sanitizeHooksInstalled = false;
+
+  // installSanitizeHooks keeps <input> only as a disabled checkbox, which is
+  // what marked emits for a "- [x]" task list item.
+  function installSanitizeHooks() {
+    if (sanitizeHooksInstalled || typeof DOMPurify === 'undefined') return;
+    sanitizeHooksInstalled = true;
+    DOMPurify.addHook('uponSanitizeElement', (node, data) => {
+      if (data.tagName !== 'input') return;
+      if ((node.getAttribute('type') || '').toLowerCase() !== 'checkbox') {
+        node.remove();
+        return;
+      }
+      node.setAttribute('disabled', '');
+    });
+  }
+
   function renderNoteBodyHtml(content) {
     if (!content) return '';
     if (typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
+      installSanitizeHooks();
       try {
-        return DOMPurify.sanitize(marked.parse(content), {
-          ADD_ATTR: ['class', 'id', 'data-note-guid'],
-          ADD_TAGS: ['div', 'a'],
-        });
+        return DOMPurify.sanitize(marked.parse(content), NOTE_SANITIZE_CONFIG);
       } catch (err) {
         console.warn('Markdown rendering failed; showing the note as plain text:', err);
       }
@@ -3712,10 +3747,27 @@
     }
   };
 
+  // escapeHtml makes text safe in HTML text AND in a quoted attribute value.
+  // It once went through textContent/innerHTML, which escapes & < > but not
+  // quotes, so in value="${escapeHtml(x)}" a double quote in x ended the
+  // attribute (N-077). Inside an inline handler's JS (onchange="f('${x}')")
+  // no HTML escaping is enough, because the browser decodes the entity
+  // before the JS runs: use jsArg there.
   function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    return String(text == null ? '' : text).replace(/[&<>"']/g, c => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[c]);
+  }
+
+  // jsArg renders a value as a JavaScript argument inside a double-quoted
+  // inline handler attribute: JSON for the JS (quotes and backslashes
+  // escaped), then escapeHtml for the attribute. The browser undoes the
+  // second and the JS parser reads the first, so a category named "O'Brien"
+  // reaches app.toggleEntrySubcat intact. With '${escapeHtml(x)}' an
+  // apostrophe ended the JS string, and the checkbox toggled on screen and
+  // changed nothing (N-077).
+  function jsArg(value) {
+    return escapeHtml(JSON.stringify(String(value == null ? '' : value)));
   }
 
   // ============================================
@@ -3726,12 +3778,17 @@
     const container = document.getElementById('toast-container');
     if (!container) return;
 
+    // Built from text nodes, never innerHTML: the message is often a
+    // server's error text or a note's or category's name (N-077).
     const toast = document.createElement('div');
     toast.className = 'toast ' + type;
-    toast.innerHTML = `
-      <span>${message}</span>
-      <button class="toast-close" onclick="this.parentElement.remove()">×</button>
-    `;
+    const text = document.createElement('span');
+    text.textContent = message;
+    const close = document.createElement('button');
+    close.className = 'toast-close';
+    close.textContent = '×';
+    close.addEventListener('click', () => toast.remove());
+    toast.append(text, close);
     container.appendChild(toast);
 
     setTimeout(() => {
@@ -3877,6 +3934,7 @@
   window.app._internal = {
     state,
     apiRequest,
+    jsArg,
     notesChanged,
     setUnsyncedChipVisible,
     showToast,
@@ -3979,10 +4037,14 @@
 
     // Initialize mermaid with sensible defaults (no auto-render — we trigger manually)
     if (typeof mermaid !== 'undefined') {
+      // 'strict', not 'loose' (N-077): loose lets a diagram in a note carry
+      // click handlers and unsanitised links, and a note can come from
+      // another device by sync. Strict encodes label HTML and disables
+      // clicks, which nothing here uses.
       mermaid.initialize({
         startOnLoad: false,
         theme: 'default',
-        securityLevel: 'loose',
+        securityLevel: 'strict',
       });
     }
 

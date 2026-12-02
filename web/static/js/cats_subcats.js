@@ -17,6 +17,8 @@
   function apiRequest(endpoint, options) { return window.app._internal.apiRequest(endpoint, options); }
   function showToast(message, type) { return window.app._internal.showToast(message, type); }
   function escapeHtml(text) { return window.app._internal.escapeHtml(text); }
+  // jsArg: a value as a JS argument inside an inline handler (see app.js).
+  function jsArg(value) { return window.app._internal.jsArg(value); }
   function renderNoteList() { return window.app._internal.renderNoteList(); }
   function updateResultCount() { return window.app._internal.updateResultCount(); }
   function updateActiveFilters() { return window.app._internal.updateActiveFilters(); }
@@ -607,7 +609,7 @@
         label.innerHTML = `
           <input type="checkbox" class="subcat-checkbox" value="${escapeHtml(subcat)}"
                  ${isSelected ? 'checked' : ''}
-                 onchange="app.toggleEntrySubcat('${escapeHtml(key)}', '${escapeHtml(subcat)}', this.checked)">
+                 onchange="app.toggleEntrySubcat(${jsArg(key)}, ${jsArg(subcat)}, this.checked)">
           <span>${escapeHtml(subcat)}</span>
         `;
         selectDiv.appendChild(label);
@@ -622,7 +624,7 @@
         label.innerHTML = `
           <input type="checkbox" class="subcat-checkbox" value="${escapeHtml(subcat)}"
                  ${isSelected ? 'checked' : ''}
-                 onchange="app.toggleEntrySubcat('${escapeHtml(key)}', '${escapeHtml(subcat)}', this.checked)">
+                 onchange="app.toggleEntrySubcat(${jsArg(key)}, ${jsArg(subcat)}, this.checked)">
           <span>${escapeHtml(subcat)} <em>(new)</em></span>
         `;
         selectDiv.appendChild(label);
@@ -642,7 +644,7 @@
         label.innerHTML = `
           <input type="checkbox" class="subcat-checkbox" value="${escapeHtml(subcat)}"
                  ${isSelected ? 'checked' : ''}
-                 onchange="app.toggleEntrySubcat('${escapeHtml(key)}', '${escapeHtml(subcat)}', this.checked)">
+                 onchange="app.toggleEntrySubcat(${jsArg(key)}, ${jsArg(subcat)}, this.checked)">
           <span>${escapeHtml(subcat)} <em>(new)</em></span>
         `;
         selectDiv.appendChild(label);

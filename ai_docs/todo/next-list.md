@@ -76,16 +76,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   through glamour inside `View()` and shows one screenful, and its cache is
   dropped whenever the detail view's different wrap width is used.
 
-- **N-077** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  Rendered note content has more reach than it should. Mermaid runs with
-  `securityLevel: 'loose'`, which allows click handlers and unsanitised
-  URLs in a diagram; the DOMPurify config allows `id` and form elements, so
-  a note body can shadow the app's own element ids; toasts are built with
-  `innerHTML` from server and user text. `escapeHtml` is also used inside
-  inline `onchange="…'${…}'"` attributes, where it does not escape quotes:
-  a category or subcategory with an apostrophe gets checkboxes that toggle
-  on screen and change nothing.
-
 - **N-078** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   TUI async replies go to whichever screen is on top. A summary can land in
   a different note's form than the one that asked, or replace text typed
@@ -249,6 +239,26 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-077** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` — Rendered note content had more
+  reach than it should. Done, in `web/static/js/app.js` and `cats_subcats.js`:
+  - **Mermaid** `securityLevel: 'strict'` (was `loose`): label HTML is
+    sanitized, clicks and `javascript:` links are off.
+  - **DOMPurify** (`NOTE_SANITIZE_CONFIG`): `SANITIZE_NAMED_PROPS` prefixes
+    note ids and names with `user-content-` (`id` is no longer added to the
+    allowed attributes; nothing needed it); form controls forbidden, except
+    task-list checkboxes, kept disabled by an `uponSanitizeElement` hook.
+  - **Toasts** built from text nodes, never `innerHTML`.
+  - **Escaping:** `escapeHtml` now escapes quotes too (it was safe only in
+    text, not in the attribute values it is used in); new `jsArg` (JSON,
+    then HTML-escaped) for values passed to inline handlers, used for the
+    subcategory checkboxes, so "O'Brien" / "it's" now reach
+    `toggleEntrySubcat`. Every other inline handler interpolates numbers.
+  Headless Chrome over CDP (12 checks): a note's `id="edit-title"` does not
+  shadow the form, form controls gone, task checkboxes disabled, a diagram
+  label's `onerror` does not run, toast markup shows as text, the
+  apostrophe subcategory ticks.
 
 - **N-073** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` — Avoidable web client costs. Done,
