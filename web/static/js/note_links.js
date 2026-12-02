@@ -159,7 +159,18 @@
         e.preventDefault();
         if (active) active.click();
       } else if (e.key === 'Escape') {
+        // This Escape means "close the popup" and nothing more. Without
+        // stopPropagation it also reached app.js's document handler, which
+        // read it as Escape in an input while editing and cancelled the whole
+        // edit — losing the note to dismiss a search box. Focus goes back to
+        // the body, where the user was typing when they opened the popup.
+        e.preventDefault();
+        e.stopPropagation();
         overlay.remove();
+        const monaco = window.app._monacoActive && window.app._monacoActive() &&
+          window.app.getMonacoEditor && window.app.getMonacoEditor();
+        if (monaco) monaco.focus();
+        else textarea.focus();
       }
     });
 

@@ -150,10 +150,10 @@ func (p Page) renderBody(b *element.Builder) any {
 
 		// Application JavaScript (cache-bust version for development)
 		// app.js must load first — it exposes _internal for cats_subcats.js
-		b.Script("src", "/static/js/app.js?v=21").R(),
-		b.Script("src", "/static/js/cats_subcats.js?v=5").R(),
+		b.Script("src", "/static/js/app.js?v=22").R(),
+		b.Script("src", "/static/js/cats_subcats.js?v=6").R(),
 		b.Script("src", "/static/js/sync.js?v=7").R(),
-		b.Script("src", "/static/js/note_links.js?v=2").R(),
+		b.Script("src", "/static/js/note_links.js?v=3").R(),
 		b.Script("src", "/static/js/image_embed.js?v=2").R(),
 		b.Script("src", "/static/js/note_search.js?v=3").R(),
 		// Advanced (SQL) query bar. Loads after app.js because it drives the
@@ -170,6 +170,6 @@ func (p Page) renderBody(b *element.Builder) any {
 		// Summarize buttons (toolbar + edit footer). Last, because it reaches
 		// into both app.js (_internal) and monaco_editor.js (the body sync it
 		// calls when the optional editor is active).
-		b.Script("src", "/static/js/summarize.js?v=2").R(),
+		b.Script("src", "/static/js/summarize.js?v=3").R(),
 	)
 }

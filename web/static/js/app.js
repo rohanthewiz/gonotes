@@ -631,6 +631,490 @@
   });
 
   // ============================================
+  // Unsaved edits: dirty check, discard guard, local drafts
+  // ============================================
+  //
+  // Leaving the edit form used to drop whatever was typed in it without a word:
+  // a click on any list row, Escape in any input, `n`, a clipboard summary
+  // landing, closing or reloading the tab. Three layers now stand between an
+  // edit and its loss:
+  //
+  //   1. confirmDiscard()  every in-app way out of the form asks first, when
+  //                        the form differs from what it was opened with.
+  //   2. beforeunload      closing or reloading the tab gets the browser's own
+  //                        "leave site?" question under the same test.
+  //   3. local draft       while the form differs, a copy sits in localStorage,
+  //                        so a crash, a killed tab or a "Leave" clicked by
+  //                        mistake still loses nothing. It is offered back the
+  //                        next time that note is edited, or at page load.
+  //
+  //   form opened ─► baseline = snapshot of the form
+  //                       │
+  //                       ▼  every DRAFT_TICK_MS while editing
+  //        snapshot == baseline ? remove draft : write draft (when it changed)
+  //
+  //   way out ─► confirmDiscard ─┬─ clean ────────► leave (no draft to keep)
+  //                              ├─ dirty, OK ────► leave, drop the draft
+  //                              └─ dirty, Cancel ► stay in the form
+  //   save ok ──────────────────────────────────► drop the draft
+  //   pagehide / tab hidden ────────────────────► flush the draft, keep it
+  //
+  // DIRTY IS COMPUTED, NOT SET. "Dirty" is a comparison of the form against the
+  // baseline, not a flag raised by input events. The form is written by more
+  // paths than fire events — typing, the Monaco mirror, image paste/drop/attach,
+  // Link to Note, Summarize, category cards, the Private box — and a flag would
+  // have to be raised by each one and would silently miss the next one added.
+  // A comparison cannot miss a writer, and it also goes clean again when the
+  // user types their way back to the original, so reverting a stray keystroke
+  // does not leave a question behind. The cost is one JSON.stringify of the
+  // form per check: checks happen at exits and once per tick, and even a body
+  // with embedded images serializes in about a millisecond.
+  //
+  // THE DRAFT IS KEYED BY USER AND NOTE GUID: gonotes-draft:<user>:<note>. The
+  // GUID, not the numeric id, because a new note has a GUID from the moment the
+  // form opens and an id only once it is saved, and because the GUID is what
+  // survives a sync. The user, because localStorage belongs to the browser,
+  // not to the account, and one person's draft must never be offered to the
+  // next person who signs in on the same machine.
+  //
+  // PRIVATE NOTES GET NO DRAFT. They are encrypted at rest on the server, and a
+  // plaintext copy in localStorage would undo that on disk. The dirty check and
+  // beforeunload still protect them; only the crash copy is given up.
+  //
+  // A draft written by another tab that is still open must not be offered here:
+  // restoring a new-note draft would put the same GUID into two forms. An
+  // editing tab therefore stamps a small "live" key beside its draft every
+  // DRAFT_LIVE_TOUCH_MS and removes it on pagehide; page load skips drafts whose
+  // live stamp is fresher than DRAFT_LIVE_TTL_MS. A reload removes the stamp on
+  // its way out (pagehide), so the reloaded page offers the draft at once; after
+  // a crash, the stamp lapses within the TTL.
+  const DRAFT_PREFIX = 'gonotes-draft:';
+  const DRAFT_LIVE_PREFIX = 'gonotes-draft-live:';
+  // Two seconds bounds what a crash can lose to the typing of the last tick;
+  // close and reload lose nothing, because pagehide flushes.
+  const DRAFT_TICK_MS = 2000;
+  // The TTL leaves room for background-tab timer throttling (about one tick a
+  // minute in Chrome), so a hidden tab's draft is not mistaken for abandoned.
+  const DRAFT_LIVE_TOUCH_MS = 15000;
+  const DRAFT_LIVE_TTL_MS = 90000;
+  // A draft nobody came back to in a month is not going to be wanted.
+  const DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+  // edit is the edit session the form is in, or null in preview mode.
+  //   guid        the note's GUID (the draft key)
+  //   noteId      the note's id, or null for a note not yet saved
+  //   wasPrivate  the note was private when opened: never drafted
+  //   baseline    snapshotForm() as opened; baselineJSON is its string
+  //   written     JSON of the form last written as a draft ('' = none yet)
+  //   holdDraft   true until a draft left by an earlier session has been
+  //               offered back, so the tick cannot delete it as "clean" first
+  //   liveAt      when the live stamp was last written
+  //   quotaWarned the "draft too large" toast was shown for this session
+  let edit = null;
+
+  function draftOwner() {
+    return state.user ? (state.user.guid || String(state.user.id || '')) : '';
+  }
+
+  function draftKey(guid) {
+    const owner = draftOwner();
+    return owner && guid ? `${DRAFT_PREFIX}${owner}:${guid}` : '';
+  }
+
+  function draftLiveKey(guid) {
+    const owner = draftOwner();
+    return owner && guid ? `${DRAFT_LIVE_PREFIX}${owner}:${guid}` : '';
+  }
+
+  // snapshotForm is everything Save would send from the form, in one plain
+  // object. Tags and categories are in it because the form changes them too
+  // (the clipboard summary adds a tag; the cards add and remove categories),
+  // and a draft that left them out would restore half an edit.
+  function snapshotForm() {
+    const val = id => {
+      const el = document.getElementById(id);
+      return el ? el.value : '';
+    };
+    const priv = document.getElementById('edit-private');
+    return {
+      title: val('edit-title'),
+      description: val('edit-description'),
+      body: val('edit-body'),
+      is_private: !!(priv && priv.checked),
+      tags: state.editTags || '',
+      categories: window.app._snapshotCategoryEntries ? window.app._snapshotCategoryEntries() : []
+    };
+  }
+
+  // isFormDirty reports whether the form differs from what it was opened with.
+  function isFormDirty() {
+    if (!edit || !state.isEditing) return false;
+    return JSON.stringify(snapshotForm()) !== edit.baselineJSON;
+  }
+
+  // beginEditSession starts tracking a form that has just been filled (or
+  // cleared, for a new note). Called after populateEditForm/clearEditForm, so
+  // the baseline is the note as opened.
+  //
+  // The previous session must already be over: callers end it BEFORE they
+  // refill the form, because ending it flushes its draft from what the form
+  // holds, and once the form has the next note in it that flush would file
+  // the next note's text under the previous note's GUID. The timer is
+  // stopped here only as a backstop and nothing is written.
+  function beginEditSession(guid, noteId, wasPrivate, holdDraft) {
+    if (edit) clearInterval(edit.timer);
+    const baseline = snapshotForm();
+    edit = {
+      guid: guid,
+      noteId: noteId || null,
+      wasPrivate: !!wasPrivate,
+      baseline: baseline,
+      baselineJSON: JSON.stringify(baseline),
+      written: '',
+      holdDraft: !!holdDraft,
+      liveAt: 0,
+      quotaWarned: false,
+      timer: null
+    };
+    edit.timer = setInterval(draftTick, DRAFT_TICK_MS);
+    if (window.app._resetSummaryUndo) window.app._resetSummaryUndo();
+  }
+
+  // rebaselineCategories folds the note's categories into the baseline once
+  // they arrive. editNote opens the form before the categories request returns
+  // (so the form is up at once), which means the baseline is taken with no
+  // cards; without this, every existing note would read as dirty the moment
+  // its categories rendered. Only the categories are replaced, so anything
+  // typed while they loaded still counts as an edit.
+  function rebaselineCategories() {
+    if (!edit) return;
+    edit.baseline.categories = snapshotForm().categories;
+    edit.baselineJSON = JSON.stringify(edit.baseline);
+  }
+
+  // endEditSession stops tracking the form.
+  //   'saved' / 'discarded'  the draft has no further use and is removed.
+  //   anything else          the draft is flushed: kept when the form still
+  //                          differs (an exit nobody guarded then still loses
+  //                          nothing), removed when it is clean.
+  function endEditSession(outcome) {
+    if (!edit) return;
+    if (outcome === 'saved' || outcome === 'discarded') {
+      removeDraft(edit.guid);
+    } else if (!edit.holdDraft) {
+      writeDraft();
+    }
+    clearInterval(edit.timer);
+    edit = null;
+    if (window.app._resetSummaryUndo) window.app._resetSummaryUndo();
+  }
+
+  function draftTick() {
+    if (!edit || !state.isEditing || edit.holdDraft) return;
+    writeDraft();
+  }
+
+  // writeDraft brings the stored draft in line with the form: removed when the
+  // form is clean or private, rewritten when it changed since the last write.
+  function writeDraft() {
+    if (!edit) return;
+    const key = draftKey(edit.guid);
+    if (!key) return;
+    const snap = snapshotForm();
+    const json = JSON.stringify(snap);
+    if (json === edit.baselineJSON || snap.is_private || edit.wasPrivate) {
+      removeDraft(edit.guid);
+      edit.written = '';
+      return;
+    }
+    if (json !== edit.written) {
+      const draft = {
+        v: 1,
+        guid: edit.guid,
+        noteId: edit.noteId,
+        // The version the form was opened on, so a restore can tell whether
+        // the note has moved on since. Read at write time because a refused
+        // save that the user then forces through advances it (see saveNote).
+        baseVersion: (state.currentNote && edit.noteId && state.currentNote.id === edit.noteId)
+          ? (state.currentNote.version || 0) : 0,
+        savedAt: Date.now(),
+        form: snap
+      };
+      try {
+        localStorage.setItem(key, JSON.stringify(draft));
+        edit.written = json;
+      } catch (err) {
+        // Almost always the quota: a body with embedded images can outgrow the
+        // few megabytes a browser allows. The previous (older) draft is left
+        // in place, since an older copy beats none, and its age is shown when
+        // it is offered. Said once per session, not every tick.
+        console.warn('Could not keep a local draft of this note:', err);
+        if (!edit.quotaWarned) {
+          edit.quotaWarned = true;
+          showToast('This note is too large to keep a local backup copy — save often', 'warning');
+        }
+        return;
+      }
+    }
+    touchDraftLive();
+  }
+
+  // pageGoing is set from pagehide until a back/forward-cache restore. While
+  // it is set, the live stamp is not written: an unloading page still gets a
+  // visibilitychange(hidden) AFTER pagehide, and its flush would otherwise
+  // re-stamp the draft as live just after pagehide removed the stamp, so the
+  // reloaded page would skip its own draft as "open in another tab".
+  let pageGoing = false;
+
+  function touchDraftLive() {
+    if (!edit || pageGoing || Date.now() - edit.liveAt < DRAFT_LIVE_TOUCH_MS) return;
+    try {
+      localStorage.setItem(draftLiveKey(edit.guid), String(Date.now()));
+      edit.liveAt = Date.now();
+    } catch (err) {
+      // A missing stamp only means another tab might offer this draft; the
+      // lease (existing notes) and the duplicate GUID refusal (new ones) still
+      // stop it from being saved twice.
+    }
+  }
+
+  function readDraft(guid) {
+    const key = draftKey(guid);
+    if (!key) return null;
+    try {
+      const draft = JSON.parse(localStorage.getItem(key) || 'null');
+      return draft && draft.form ? draft : null;
+    } catch (err) {
+      localStorage.removeItem(key);
+      return null;
+    }
+  }
+
+  function removeDraft(guid) {
+    const key = draftKey(guid);
+    if (!key) return;
+    localStorage.removeItem(key);
+    localStorage.removeItem(draftLiveKey(guid));
+  }
+
+  // applyDraft puts a draft's fields into the open form. The baseline is left
+  // alone, so the form reads as dirty afterwards — which it is: the restored
+  // text is not saved.
+  function applyDraft(form) {
+    document.getElementById('edit-title').value = form.title || '';
+    document.getElementById('edit-description').value = form.description || '';
+    document.getElementById('edit-body').value = form.body || '';
+    document.getElementById('edit-private').checked = !!form.is_private;
+    state.editTags = form.tags || null;
+    if (window.app._syncBodyToMonaco) window.app._syncBodyToMonaco();
+    if (window.app._restoreCategoryEntries) window.app._restoreCategoryEntries(form.categories || []);
+    updateEditMetaSummary();
+  }
+
+  function draftAge(draft) {
+    return formatRelativeTime(new Date(draft.savedAt || Date.now()).toISOString()).toLowerCase();
+  }
+
+  // offerDraft runs once a note's form is fully open (categories included) and
+  // asks whether to bring back a draft an earlier session left for it.
+  //   choice 'ask'      confirm first; Cancel removes the draft
+  //   choice 'restore'  the user already said yes (the page-load offer)
+  // A draft identical to the form is removed without asking: it is what a
+  // save that succeeded just before a crash leaves behind.
+  function offerDraft(choice) {
+    if (!edit) return;
+    edit.holdDraft = false;
+    const draft = readDraft(edit.guid);
+    if (!draft) return;
+    if (JSON.stringify(draft.form) === JSON.stringify(snapshotForm())) {
+      removeDraft(edit.guid);
+      return;
+    }
+    if (choice !== 'restore') {
+      const name = (draft.form.title || '').trim() || 'this note';
+      let msg = `“${name}” has unsaved changes kept in this browser (${draftAge(draft)}).`;
+      if (draft.baseVersion && state.currentNote && state.currentNote.version &&
+          draft.baseVersion !== state.currentNote.version) {
+        msg += '\n\nThe note has been changed elsewhere since then. Restoring puts your ' +
+          'version over that change when you save.';
+      }
+      msg += '\n\nOK: restore them.\nCancel: discard them and edit the note as saved.';
+      if (!confirm(msg)) {
+        removeDraft(edit.guid);
+        return;
+      }
+    }
+    applyDraft(draft.form);
+    showToast('Unsaved changes restored — Save to keep them', 'success');
+  }
+
+  // offerDraftAtLoad offers back what a reload, a closed tab or a crash left
+  // behind. One draft per load, the newest, because a tab edits one note at a
+  // time; drafts of existing notes that are not chosen here are still offered
+  // when their note is next edited.
+  function offerDraftAtLoad() {
+    pruneDrafts();
+    const owner = draftOwner();
+    if (!owner) return;
+    const mine = `${DRAFT_PREFIX}${owner}:`;
+    const candidates = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(mine)) continue;
+      const draft = readDraft(key.slice(mine.length));
+      if (!draft) continue;
+      // Still being written by another open tab: not abandoned, not ours.
+      const live = Number(localStorage.getItem(draftLiveKey(draft.guid)) || 0);
+      if (live && Date.now() - live < DRAFT_LIVE_TTL_MS) continue;
+      candidates.push(draft);
+    }
+    candidates.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+
+    for (const draft of candidates) {
+      const note = state.notes.find(n => n.guid === draft.guid);
+      // Already saved as the draft has it (a save that landed just before the
+      // tab died): nothing to offer.
+      if (note && draftMatchesNote(draft, note)) {
+        removeDraft(draft.guid);
+        continue;
+      }
+
+      const name = (draft.form.title || '').trim() || (note ? 'a note' : 'a new note');
+      const gone = !note && draft.noteId;
+      let msg = `Unsaved changes to “${name}” were kept in this browser (${draftAge(draft)}).`;
+      if (gone) msg += '\n\nThat note has since been deleted; restoring opens your changes as a new note.';
+      msg += '\n\nOK: open them in the editor.\nCancel: discard them.';
+      if (!confirm(msg)) {
+        removeDraft(draft.guid);
+        return;
+      }
+
+      if (note) {
+        // editNote takes the lease and loads categories, then offerDraft
+        // applies this draft without asking again.
+        editNoteWithDraft(note.id, 'restore');
+        return;
+      }
+      // A note never saved keeps its GUID. A deleted one gets a fresh GUID:
+      // reusing it could collide with the deletion's sync tombstone.
+      const guid = gone ? generateGUID() : draft.guid;
+      if (gone) removeDraft(draft.guid);
+      startNewNote(guid);
+      applyDraft(draft.form);
+      showToast('Unsaved changes restored — Save to keep them', 'success');
+      return;
+    }
+  }
+
+  // draftMatchesNote reports whether a draft holds nothing the saved note does
+  // not, judged from what the page has loaded: the list payload for the fields
+  // and tags, noteCategoryMap for the categories. Every field Save writes is
+  // compared, categories included: a draft whose only change is a category
+  // card is still an unsaved edit and must not be dropped as "already saved".
+  // When in doubt it answers false, which costs one needless question; the
+  // other mistake would cost the edit.
+  function draftMatchesNote(draft, note) {
+    const f = draft.form;
+    if ((note.title || '') !== (f.title || '') ||
+        (note.description || '') !== (f.description || '') ||
+        (note.body || '') !== (f.body || '') ||
+        !!note.is_private !== !!f.is_private ||
+        (note.tags || '') !== (f.tags || '')) {
+      return false;
+    }
+    // Categories as "name → sorted selected subcategories", the comparison
+    // the server makes (names folded, subcategory order ignored).
+    const canon = list => JSON.stringify(list
+      .map(c => [String(c.name || '').toLowerCase(), (c.subs || []).slice().sort()])
+      .sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)));
+    const saved = (state.noteCategoryMap[note.id] || [])
+      .map(m => ({ name: m.categoryName, subs: m.subcategories }));
+    const drafted = (f.categories || [])
+      .map(c => ({ name: c.categoryName, subs: c.selectedSubcats }));
+    return canon(saved) === canon(drafted);
+  }
+
+  // pruneDrafts drops drafts (any user's) older than DRAFT_MAX_AGE_MS, and
+  // live stamps left by a tab that died, so storage cannot fill with them.
+  function pruneDrafts() {
+    const now = Date.now();
+    const stale = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+      if (key.startsWith(DRAFT_PREFIX)) {
+        let savedAt = 0;
+        try { savedAt = (JSON.parse(localStorage.getItem(key) || '{}') || {}).savedAt || 0; } catch (err) { /* unreadable: prune */ }
+        if (now - savedAt > DRAFT_MAX_AGE_MS) stale.push(key);
+      } else if (key.startsWith(DRAFT_LIVE_PREFIX)) {
+        if (now - Number(localStorage.getItem(key) || 0) > DRAFT_MAX_AGE_MS) stale.push(key);
+      }
+    }
+    stale.forEach(key => localStorage.removeItem(key));
+  }
+
+  // confirmDiscard is the one question every in-app way out of the edit form
+  // asks: list rows, the sync panel's Open, Escape, Cancel, `n`, New, a
+  // clipboard summary, logout. It answers true when leaving may go ahead —
+  // the form is clean, or the user agreed to discard — and false when the user
+  // chose to stay. Agreeing ends the session as discarded (the draft goes), so
+  // the caller's own exit finds nothing left to protect.
+  //
+  // confirm() rather than a custom dialog, as for the lease takeover: the
+  // caller has to stop until it is answered, and every caller is synchronous.
+  function confirmDiscard() {
+    if (!isFormDirty()) return true;
+    const title = (document.getElementById('edit-title').value || '').trim();
+    const name = title ? `“${title}”` : 'this new note';
+    if (!confirm(`Discard unsaved changes to ${name}?\n\nOK: discard them.\nCancel: keep editing.`)) {
+      return false;
+    }
+    endEditSession('discarded');
+    return true;
+  }
+  window.app = window.app || {};
+  window.app._confirmDiscard = confirmDiscard;
+  window.app._isFormDirty = isFormDirty;
+  // The GUID of the note in the edit form, or '' when none is open. Lets the
+  // summarizer tell whether the form it started from is still the one open.
+  window.app._editingGuid = function() { return edit && state.isEditing ? edit.guid : ''; };
+
+  // Closing or reloading the tab. Browsers show their own wording and ignore
+  // any custom message; returnValue is set for the ones that still read it.
+  // The draft is flushed first, so even "Leave" keeps the text.
+  window.addEventListener('beforeunload', function(e) {
+    if (!isFormDirty()) return;
+    if (!edit.holdDraft) writeDraft();
+    e.preventDefault();
+    e.returnValue = '';
+  });
+
+  // pagehide is the last event a closing tab reliably gets. The draft is
+  // flushed and the live stamp removed, so the next load (a reload, usually)
+  // treats the draft as abandoned and offers it. The session itself is kept:
+  // a page restored from the back/forward cache carries on editing, and its
+  // next tick stamps the draft live again.
+  window.addEventListener('pagehide', function() {
+    pageGoing = true;
+    if (!edit) return;
+    if (!edit.holdDraft) writeDraft();
+    localStorage.removeItem(draftLiveKey(edit.guid));
+    edit.liveAt = 0;
+  });
+
+  // Back from the back/forward cache: this page is editing again, so its
+  // draft is live again from the next tick.
+  window.addEventListener('pageshow', function(e) {
+    if (e.persisted) pageGoing = false;
+  });
+
+  // A hidden tab may be discarded without a pagehide (mobile browsers, memory
+  // pressure), so going to the background flushes too.
+  document.addEventListener('visibilitychange', function() {
+    if (document.visibilityState === 'hidden' && edit && !edit.holdDraft) writeDraft();
+  });
+
+  // ============================================
   // Authentication Functions
   // ============================================
 
@@ -671,6 +1155,9 @@
 
   window.app = window.app || {};
   window.app.logout = function() {
+    // Logging out leaves the page, so an open form is asked about first. A
+    // confirmed discard also drops its draft, so nothing of it is kept.
+    if (!confirmDiscard()) return;
     clearAuthToken();
     window.location.href = '/login';
   };
@@ -719,6 +1206,10 @@
   //
   // Omitting `limit` is how the API spells "no limit" — see ListNotes, where
   // an absent parameter leaves limit at 0 and 0 means unbounded.
+  //
+  // Resolves to true when the list was loaded and false when it was not, for
+  // callers that must not read an empty state.notes as "there are no notes"
+  // (offerDraftAtLoad would take every draft's note for deleted).
   async function loadNotes() {
     updateSyncStatus('syncing', 'Loading...');
     try {
@@ -731,29 +1222,74 @@
         renderNoteList();
         updateResultCount();
         updateSyncStatus('synced', 'Synced');
+        return true;
       }
     } catch (error) {
       updateSyncStatus('error', 'Failed to load');
     }
+    return false;
   }
 
+  // newNote opens an empty form. It answers false when the user chose to keep
+  // editing the note already open (see confirmDiscard), so a caller that
+  // fills the new form in afterwards (the clipboard summary) knows not to.
   window.app.newNote = function() {
+    if (!confirmDiscard()) return false;
+    startNewNote(generateGUID());
+    return true;
+  };
+
+  // startNewNote is newNote past the discard question, with the GUID chosen
+  // by the caller: a fresh one, or a never-saved draft's own (offerDraftAtLoad).
+  function startNewNote(guid) {
     // A new note has no id to lease; whatever this tab was editing is done.
+    // Its session ends while the form still shows it (see beginEditSession).
     releaseLease();
+    endEditSession();
     state.currentNote = null;
     state.isEditing = true;
     clearEditForm();
-    document.getElementById('edit-guid').value = generateGUID();
+    document.getElementById('edit-guid').value = guid;
+    // Nothing earlier can have written a draft under a GUID minted just now,
+    // so there is nothing to hold for; a restored draft is applied by the
+    // caller, after this baseline, and so reads as the unsaved edit it is.
+    beginEditSession(guid, null, false, false);
     showEditMode();
+  }
+
+  window.app.editNote = function(noteId) {
+    return editNoteWithDraft(noteId, 'ask');
   };
 
-  window.app.editNote = async function(noteId) {
+  // editNoteWithDraft is editNote with a say over a draft left for the note:
+  // 'ask' offers it back, 'restore' applies it (the page-load offer already
+  // asked). See offerDraft.
+  async function editNoteWithDraft(noteId, draftChoice) {
     const note = state.notes.find(n => n.id === noteId);
     if (note) {
+      // Asking to edit the note that is already in the form (`e`, or its
+      // row's Edit button) is a no-op. It used to re-read the note and refill
+      // the form, which threw away everything typed so far.
+      if (state.isEditing && edit && edit.noteId === noteId) {
+        document.getElementById('edit-title').focus();
+        return;
+      }
+      // Switching from another open form to this one asks first, before the
+      // lease request below can release that form's lease.
+      if (!confirmDiscard()) return;
+      const wasEditing = state.isEditing;
+
       // Lease first, form second. Opening the form before knowing whether
       // someone else has the note open would let the user start typing into an
       // edit they might then be asked to abandon.
-      if (!(await beginEditLease(noteId))) return;
+      if (!(await beginEditLease(noteId))) {
+        // Turned away from this note while another form was open. That form's
+        // lease is already gone (beginEditLease releases before asking) and
+        // its edits, if any, were just discarded, so it is closed rather than
+        // left on screen looking editable with nothing tracking it.
+        if (wasEditing && state.isEditing) leaveEdit();
+        return;
+      }
 
       // Open the form on the note as the server has it NOW, not as the list
       // had it when the page last loaded. A tab can sit open for hours while
@@ -778,20 +1314,36 @@
         console.warn('Could not refresh the note before editing; using the cached copy', err);
       }
 
+      // Whatever form was open ends here, while it still shows its own note
+      // (see beginEditSession); confirmDiscard above has already asked.
+      endEditSession();
       state.currentNote = note;
       state.isEditing = true;
       populateEditForm(note);
+      // holdDraft: a draft an earlier session left for this note must not be
+      // swept away as "clean" by a tick before offerDraft below has asked.
+      beginEditSession(note.guid, note.id, note.is_private, true);
+      const session = edit;
       showEditMode();
 
       // Fetch note's categories from the API and populate multi-category entries.
       // Done after showEditMode so the form is visible while categories load.
       await window.app._loadEditNoteCategories(noteId);
 
+      // The user may have left the form while the categories loaded; what is
+      // open now (if anything) is some other session's business.
+      if (edit !== session) return;
+      rebaselineCategories();
+
       // Categories arrive after the fold state was applied, so refresh the
       // collapsed summary now that the count is known.
       updateEditMetaSummary();
+
+      // Last, so a restored draft lands on a form that is complete: applying
+      // it before the categories arrived would have them added back on top.
+      offerDraft(draftChoice);
     }
-  };
+  }
 
   window.app.editCurrentNote = function() {
     if (state.currentNote) {
@@ -881,6 +1433,11 @@
       if (response && response.data) {
         const savedNoteId = response.data.id;
 
+        // The server has the text now, so the form is no longer the only copy:
+        // end the session before anything below can be slow or throw, and so
+        // the selectNote at the end leaves the form without asking.
+        endEditSession('saved');
+
         // Multi-category diff-based save — delegated to cats_subcats.js
         try {
           await window.app._saveCategoryAssignments(savedNoteId);
@@ -947,7 +1504,16 @@
     return false;
   };
 
+  // cancelEdit is the Cancel button and Escape. It answers false when the user
+  // chose to keep editing a form with unsaved changes.
   window.app.cancelEdit = function() {
+    if (!confirmDiscard()) return false;
+    leaveEdit();
+    return true;
+  };
+
+  // leaveEdit closes the form back to the preview, past the discard question.
+  function leaveEdit() {
     state.isEditing = false;
     if (state.currentNote) {
       showPreviewMode();
@@ -958,7 +1524,7 @@
       // at narrow widths hand the space back to the list.
       setRightPanelOpen(false);
     }
-  };
+  }
 
   window.app.deleteCurrentNote = async function() {
     if (!state.currentNote) return;
@@ -1216,6 +1782,10 @@
   window.app.selectNote = function(noteId) {
     const note = state.notes.find(n => n.id === noteId);
     if (note) {
+      // Selecting a note shows it in place of the edit form, so an open form
+      // with unsaved changes is asked about first. This covers every caller:
+      // list rows and their Preview button, the sync panel's Open, note links.
+      if (!confirmDiscard()) return;
       state.currentNote = note;
       state.isEditing = false;
 
@@ -2433,8 +3003,12 @@
 
   function showPreviewMode() {
     // Every way out of edit mode comes through here (save, cancel, picking
-    // another note), so this is where the lease is given back.
+    // another note), so this is where the lease is given back and the edit
+    // session ends. The ways out have already asked (confirmDiscard) or saved,
+    // so the session is usually gone by now; one still running here left by a
+    // path nobody guarded, and ending it without an outcome keeps its draft.
     releaseLease();
+    endEditSession();
     document.getElementById('edit-mode').classList.remove('active');
     document.getElementById('preview-mode').classList.remove('hidden');
   }
@@ -2919,8 +3493,14 @@
 
     // Don't trigger shortcuts when typing in inputs
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
-      // Allow Escape to cancel edit
-      if (e.key === 'Escape' && state.isEditing) {
+      // Escape cancels the edit only from the edit form's own fields. Other
+      // inputs use Escape for themselves — the search box and query bar clear
+      // or close, the Link to Note popup closes — and used to cancel the edit
+      // underneath as well. defaultPrevented skips an Escape a widget inside
+      // the form already handled (Monaco's find and suggest boxes). Cancel
+      // still asks before discarding anything (confirmDiscard).
+      if (e.key === 'Escape' && state.isEditing && !e.defaultPrevented &&
+          e.target.closest('#edit-form')) {
         window.app.cancelEdit();
       }
       // Allow Ctrl+S to save
@@ -3120,7 +3700,7 @@
     // Load notes, categories, and category mappings.
     // Notes and categories load in parallel; mappings depend on auth but
     // can run concurrently with the other two since it's a separate endpoint.
-    await Promise.all([
+    const [notesLoaded] = await Promise.all([
       loadNotes(),
       window.app._loadCategories(),
       window.app._loadNoteCategoryMappings()
@@ -3129,6 +3709,11 @@
     refreshNoteLocks();
     // Re-render after mappings are loaded so categories show in the list
     renderNoteList();
+    // Last: the offer may open the editor, which wants the list and the
+    // categories in place. Skipped when the list did not load: it decides
+    // which drafts belong to deleted notes by their absence from the list.
+    // The drafts stay, for the next load or the next edit of their note.
+    if (notesLoaded) offerDraftAtLoad();
   }
 
   // Start the app when DOM is ready

@@ -2,6 +2,7 @@
 //
 //   toolbar     Summarize clipboard → a NEW note, prefilled and unsaved
 //   edit footer Summarize           → replaces the body being edited, in place
+//               Undo summary        → puts that body back (one level)
 //
 // Both post to /api/v1/summarize, which runs the `claude` CLI on the machine
 // the SERVER runs on (see web/api/summarize.go and package summarize). Two
@@ -29,6 +30,7 @@
   // that reveals them runs later.
   function clipBtn() { return document.getElementById('btn-summarize-clip'); }
   function bodyBtn() { return document.getElementById('btn-summarize-body'); }
+  function undoBtn() { return document.getElementById('btn-summarize-undo'); }
 
   function internals() { return (window.app && window.app._internal) || null; }
 
@@ -158,6 +160,17 @@
       return;
     }
 
+    // The summary opens as a new note, replacing any form that is open. That
+    // form is settled NOW, before the model call, rather than when the summary
+    // lands: asking up front puts the question next to the click that caused
+    // it, and a declined answer costs no model call. Agreeing closes the form
+    // at once, so nothing can be typed into it during the wait that the new
+    // note would then silently replace. (The clipboard is read first because
+    // some browsers only allow it within the click's own user gesture.)
+    if (window.app._editingGuid && window.app._editingGuid() && window.app.cancelEdit) {
+      if (!window.app.cancelEdit()) return;
+    }
+
     // The toolbar button is icon-only, so busy() has nothing to relabel — it
     // shows the disabled state plus a pulsing icon (aria-busy in app.css). The toast
     // carries the rest, and says the same thing the TUI's status line says on
@@ -171,8 +184,14 @@
 
     // A NEW note, deliberately: the clipboard door never touches an existing
     // one. newNote() clears the form and mints the guid, so everything below is
-    // filling in blanks.
-    window.app.newNote();
+    // filling in blanks. It asks before replacing a form with unsaved changes
+    // (one opened during the wait); if the user keeps that form, the summary
+    // is dropped rather than poured into it. The clipboard still holds the
+    // text, so nothing is lost but the model call.
+    if (window.app.newNote() === false) {
+      toast('Summary not opened — you kept the note you were editing. Summarize the clipboard again when done.', 'info');
+      return;
+    }
     // Tagged "summary", as the TUI's clipboard summary is (summarizeTag in
     // tui/summarize.go), so "which notes did a model condense" stays a query:
     // tags = 'summary'. The body door doesn't tag, in either UI: it rewrites
@@ -192,6 +211,57 @@
   // Door 2 — the body on screen
   // ============================================
 
+  // ============================================
+  // One-step undo for Door 2
+  // ============================================
+  //
+  // Door 2 replaces text the user wrote, and a textarea's own undo cannot get
+  // it back (assigning .value clears the native undo stack). So the body as it
+  // stood just before the replacement is kept, together with the title and
+  // description the summary filled in, and the "Undo summary" button beside
+  // Summarize puts them back. One level: a second summary replaces the saved
+  // state, and the saved state goes when the edit session ends (app.js calls
+  // _resetSummaryUndo when a form opens or closes), so it can never be
+  // restored into a different note.
+  //
+  //   guid      the note it belongs to (checked again on undo)
+  //   body      the body before the summary replaced it
+  //   summary   the body the summary put in (to tell whether it was edited)
+  //   title / description  the value the summary filled in, or null when it
+  //             left that field alone; undo empties a field only while it
+  //             still holds exactly that value
+  let undoState = null;
+
+  function resetSummaryUndo() {
+    undoState = null;
+    const btn = undoBtn();
+    if (btn) btn.style.display = 'none';
+  }
+  window.app._resetSummaryUndo = resetSummaryUndo;
+
+  window.app.undoSummarizeBody = function() {
+    const saved = undoState;
+    const guid = window.app._editingGuid ? window.app._editingGuid() : '';
+    if (!saved || !guid || guid !== saved.guid) {
+      resetSummaryUndo();
+      return;
+    }
+    // The summary is the user's to edit once it lands. Undoing after they
+    // have would throw that work away as well, so it asks.
+    if (readBody() !== saved.summary &&
+        !confirm('You have edited the summary since it replaced the body.\n\n' +
+          'OK: put the original body back anyway (those edits are lost).\nCancel: keep the summary.')) {
+      return;
+    }
+    writeBody(saved.body);
+    const title = document.getElementById('edit-title');
+    const desc = document.getElementById('edit-description');
+    if (title && saved.title !== null && title.value === saved.title) title.value = '';
+    if (desc && saved.description !== null && desc.value === saved.description) desc.value = '';
+    resetSummaryUndo();
+    toast('Summary undone — the body is back as it was', 'success');
+  };
+
   window.app.summarizeBody = async function() {
     const btn = bodyBtn();
     const text = readBody();
@@ -199,6 +269,10 @@
       toast('Nothing to summarize — the body is empty', 'info');
       return;
     }
+    // The form this summary is for. A model call takes seconds, long enough
+    // to cancel, save, or open another note; the result must then not land
+    // in whatever form happens to be open.
+    const guid = window.app._editingGuid ? window.app._editingGuid() : '';
 
     // Announced as well as relabelled: the footer button can be scrolled out of
     // view or simply not where the eye is after a click, and this door is the
@@ -210,10 +284,20 @@
     busy(btn, false);
     if (!res) return;
 
+    if (!guid || !window.app._editingGuid || window.app._editingGuid() !== guid) {
+      toast('Summary dropped — the note it was for is no longer open', 'info');
+      return;
+    }
+
+    // Kept for "Undo summary". Read now, not when the request went out, so
+    // anything typed during the wait comes back too.
+    const before = readBody();
+
     // The body is REPLACED — that is the request — but the note on disk is
-    // untouched until Save, and Cancel still walks away from all of it. The
-    // toast says so, because a replaced body is the one change here the user
-    // did not watch happen.
+    // untouched until Save, Cancel still walks away from all of it (asking
+    // first, as for any unsaved edit), and Undo summary puts the old body
+    // back. The toast says so, because a replaced body is the one change here
+    // the user did not watch happen.
     writeBody(res.body);
 
     // Title and description are only FILLED IN, never overwritten: a title the
@@ -225,8 +309,17 @@
     if (title && !title.value.trim() && res.title) { title.value = res.title; filled.push('title'); }
     if (desc && !desc.value.trim() && res.description) { desc.value = res.description; filled.push('description'); }
 
+    undoState = {
+      guid: guid,
+      body: before,
+      summary: res.body,
+      title: filled.includes('title') ? title.value : null,
+      description: filled.includes('description') ? desc.value : null
+    };
+    if (undoBtn()) undoBtn().style.display = '';
+
     const suffix = filled.length ? ' (' + filled.join(' and ') + ' filled in)' : '';
-    toast('Body replaced with the summary' + suffix + ' — Save to keep it', 'success');
+    toast('Body replaced with the summary' + suffix + ' — Save to keep it, or Undo summary to go back', 'success');
   };
 
   // ============================================

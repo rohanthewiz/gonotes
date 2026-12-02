@@ -219,6 +219,13 @@ func (p PreviewPanel) Render(b *element.Builder) any {
 						b.Button("type", "button", "class", "btn btn-secondary", "id", "btn-summarize-body",
 							"style", "display:none", "onclick", "app.summarizeBody()",
 							"title", "Replace the body with a summary of it (not saved until you save)").T("Summarize"),
+						// Puts back the body Summarize replaced (summarize.js keeps
+						// one level). Shown only while there is something to undo:
+						// from a summary landing until it is undone, a second summary
+						// replaces it, or the form closes.
+						b.Button("type", "button", "class", "btn btn-secondary", "id", "btn-summarize-undo",
+							"style", "display:none", "onclick", "app.undoSummarizeBody()",
+							"title", "Put back the body as it was before Summarize replaced it").T("Undo summary"),
 						b.Button("type", "button", "class", "btn btn-secondary", "onclick", "app.showLinkNotePopup()").T("Link to Note"),
 						b.Button("type", "button", "class", "btn btn-secondary", "onclick", "app.cancelEdit()").T("Cancel"),
 						b.Button("type", "submit", "class", "btn btn-primary", "id", "btn-save").T("Save"),

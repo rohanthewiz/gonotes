@@ -732,6 +732,52 @@
     if (window.app._updateEditMetaSummary) window.app._updateEditMetaSummary();
   }
 
+  // snapshotCategoryEntries returns the form's category cards as plain data,
+  // for app.js's unsaved-edit check and local drafts. The shape is canonical —
+  // cards ordered by key, subcategory selections sorted — so two snapshots of
+  // the same cards compare equal as JSON however they were built: the card
+  // order follows insertion, and the server already treats a selection as a
+  // set (categoryAssignmentsChanged sorts for the same reason).
+  function snapshotCategoryEntries() {
+    return [...categoryEntries.entries()]
+      .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      .map(([, entry]) => ({
+        categoryId: entry.categoryId,
+        categoryName: entry.categoryName,
+        selectedSubcats: entry.selectedSubcats.slice().sort(),
+        newSubcategories: entry.newSubcategories.slice(),
+        isNew: !!entry.isNew
+      }));
+  }
+
+  // restoreCategoryEntries replaces the cards with a draft's. The draft may be
+  // days old, so each card is re-resolved against the categories as they are
+  // now: by id first, then by name (a category the draft was going to create
+  // may have been created since, elsewhere). One that resolves to nothing is
+  // created on save, as a card typed fresh would be.
+  //
+  // originalCategoryEntries is left alone: it is what the server holds for
+  // this note, and saveCategoryAssignments diffs against it.
+  function restoreCategoryEntries(list) {
+    const cats = getState().categories || [];
+    categoryEntries.clear();
+    (list || []).forEach(saved => {
+      if (!saved || !saved.categoryName) return;
+      const lower = saved.categoryName.toLowerCase();
+      const existing = (saved.categoryId && cats.find(c => c.id === saved.categoryId)) ||
+        cats.find(c => c.name.toLowerCase() === lower);
+      const name = existing ? existing.name : saved.categoryName;
+      categoryEntries.set(name.toLowerCase(), {
+        categoryId: existing ? existing.id : null,
+        categoryName: name,
+        selectedSubcats: (saved.selectedSubcats || []).slice(),
+        newSubcategories: (saved.newSubcategories || []).slice(),
+        isNew: !existing
+      });
+    });
+    renderAllCategoryEntries();
+  }
+
   // ============================================
   // Edit Note Category Loading
   // ============================================
@@ -1237,6 +1283,8 @@
   window.app._loadNoteCategoryMappings = loadNoteCategoryMappings;
   window.app._renderPreviewCategories = renderPreviewCategories;
   window.app._clearCategoryEntries = clearCategoryEntries;
+  window.app._snapshotCategoryEntries = snapshotCategoryEntries;
+  window.app._restoreCategoryEntries = restoreCategoryEntries;
   window.app._renderAllCategoryEntries = renderAllCategoryEntries;
   window.app._renderSubcategoryChips = renderSubcategoryChips;
   window.app._loadEditNoteCategories = loadEditNoteCategories;
