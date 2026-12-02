@@ -42,6 +42,12 @@ type browseScreen struct {
 	// asked under, and only the newest is applied (see reloadNotes).
 	loadGen int
 
+	// refilterSelect is set while a reload under an applied "/" filter waits
+	// for the list's re-filter (FilterMatchesMsg): the note to select again
+	// once it lands, and that pagination must be recomputed (N-079).
+	refilterPending bool
+	refilterSelect  int64
+
 	// catFilter is the active category filter; nil means "all notes".
 	catFilter *models.Category
 	// subFilter narrows catFilter to the notes carrying ALL of these
@@ -497,6 +503,20 @@ func (s *browseScreen) loadNotesForFilter() tea.Cmd {
 	return loadNotesCmd(s.sess.store, s.sess.user.GUID)
 }
 
+// selectNoteByID moves the cursor to the note with this id among the rows on
+// show, paging as needed; a note no longer listed leaves the cursor alone.
+func (s *browseScreen) selectNoteByID(id int64) {
+	if id == 0 {
+		return
+	}
+	for i, it := range s.list.VisibleItems() {
+		if ni, ok := it.(noteItem); ok && ni.note.ID == id {
+			s.list.Select(i)
+			return
+		}
+	}
+}
+
 func (s *browseScreen) selectedNote() *models.Note {
 	if item, ok := s.list.SelectedItem().(noteItem); ok {
 		return &item.note
@@ -523,7 +543,36 @@ func (s *browseScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			items = append(items, noteItem{note: n, heldBy: s.heldBy(n.ID)})
 		}
 		s.list.Title = s.title()
-		return s, s.list.SetItems(items)
+
+		// Keep the selection on the same note across the reload, by id: a
+		// save or a flag reloads the list, and the cursor should not jump.
+		var keep int64
+		if n := s.selectedNote(); n != nil {
+			keep = n.ID
+		}
+		cmd := s.list.SetItems(items)
+		if s.list.FilterState() == list.Unfiltered {
+			s.selectNoteByID(keep)
+			return s, cmd
+		}
+		// Under an applied "/" filter, SetItems has emptied the filtered set
+		// and paginated that (one page, cursor at the top); the matches come
+		// back asynchronously in a FilterMatchesMsg, which does not paginate
+		// again. So both are finished there. (bubbles v2 list; N-079.)
+		s.refilterPending = true
+		s.refilterSelect = keep
+		return s, cmd
+
+	case list.FilterMatchesMsg:
+		var cmd tea.Cmd
+		s.list, cmd = s.list.Update(msg)
+		if s.refilterPending {
+			s.refilterPending = false
+			// SetSize is the list's public way to paginate again.
+			s.list.SetSize(s.list.Width(), s.list.Height())
+			s.selectNoteByID(s.refilterSelect)
+		}
+		return s, cmd
 
 	case locksLoadedMsg:
 		// A failure here is deliberately silent. The badge is a convenience;

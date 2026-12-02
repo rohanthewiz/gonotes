@@ -63,14 +63,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   through glamour inside `View()` and shows one screenful, and its cache is
   dropped whenever the detail view's different wrap width is used.
 
-- **N-079** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  TUI, with a `/` filter applied: any reload (back from a note, flag,
-  delete, save) returns to page 1 and pagination stays at one page, so
-  results past the first page are unreachable until a resize or re-filter.
-  From bubbles v2.1.1 `SetItems` clearing `filteredItems` and
-  `FilterMatchesMsg` not recomputing pagination. Read from library source,
-  not run; write a teatest for it first.
-
 - **N-080** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Smaller TUI reliability items. "Sync now" over HTTP uses the 15s client
   while the server syncs synchronously (30s per hub request), so a slow hub
@@ -218,6 +210,19 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-079** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0050-n085-n078-n079-backups-tui-replies` — TUI, with a `/` filter applied, any
+  reload landed on page 1 with pagination stuck at one page. **Confirmed
+  by test first** (`tui/filter_reload_test.go`: 30 notes, filter "note",
+  page 2, reload → 1 page instead of 10, selection back on the first
+  note), from bubbles v2's `SetItems` paginating an emptied filtered set
+  before the asynchronous `FilterMatchesMsg` refills it. Done, in
+  `tui/browse.go`: a reload under an applied filter remembers the selected
+  note; when the matches land the screen calls `SetSize` (the list's public
+  way to paginate again) and selects that note by id
+  (`selectNoteByID`). An unfiltered reload keeps the selection by id too,
+  so a save or flag no longer moves the cursor.
 
 - **N-078** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0050-n085-n078-n079-backups-tui-replies` — TUI async replies went to whichever
