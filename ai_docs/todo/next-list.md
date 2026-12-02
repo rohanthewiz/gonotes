@@ -36,7 +36,7 @@ with every item's premise re-checked against the code at `e0c2a39`.
 - Open, Validate and Roadmap stay in ID order. Edit an item's text in place
   when its premise changes; keep its ID and `raised`.
 
-**Next ID:** N-090
+**Next ID:** N-091
 
 ## Open
 
@@ -268,15 +268,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   divergence is invisible to it. (The empty-body 401 retry that was listed
   here is fixed; see N-060.)
 
-- **N-088** · raised `2026-1201-1908-n059-sync-retry-resend` · value medium
-  Items sync parked as needing attention (N-059) cannot be seen in full or
-  dismissed from either UI. The status carries `attention` (title,
-  direction, reason, first 20) and `POST /api/v1/sync/control/attention/dismiss`
-  clears one or all, but the web banner and the TUI only name one item by
-  title or give a count, and the banner shows only when sync is due. Wanted:
-  a list (web sync panel, TUI sync dialog) with the reason, a way to open
-  the note, and Dismiss.
-
 - **N-089** · raised `2026-1201-1908-n059-sync-retry-resend` · value low
   Two gaps in N-059's repairs, both where they meet conflict handling
   (N-063; N-062, the other neighbour, is closed). A pulled change parked because the item had local edits
@@ -304,6 +295,15 @@ here from Open by hand, keeping their ID and `raised`.
   Sync/Settings panel (Resolve opens the conflict list on top of it), and
   search-term marks in the preview. Verified only in headless Chrome over
   CDP, at 1400px and 700px, in both themes.
+
+- **N-090** · raised `2026-1201-1941-n088-sync-attention-review` · value low
+  Hand check of N-088's review lists. TUI, in a real terminal and in a cats
+  pane: the "⚠ … — S to review" status line, the sync dialog's preview and
+  `a`, the review screen (wrapped reason, scrolling, enter into the note and
+  back, `d`, `D` and its confirm). Web, in a real browser in the light
+  theme: the banner's Review and the Sync tab's list. Verified so far by
+  unit tests, the HTTP store against a live spoke, and headless Chrome over
+  CDP in the dark theme only.
 
 ## Roadmap
 
@@ -353,6 +353,26 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-088** · raised `2026-1201-1908-n059-sync-retry-resend` · closed
+  2026-12-01, `2026-1201-1941-n088-sync-attention-review` — Items sync parked
+  as needing attention could only be counted (or one named) and dismissed
+  through the API, and the web banner showed them only when a sync was due.
+  Done:
+  - **API.** `GET /api/v1/sync/control/attention` lists every parked item
+    (`{"items": [...]}`; the status keeps its first 20), with title and a new
+    display-only `note_id` (`SyncIssue.NoteID`, `SyncClient.AttentionItems`).
+  - **Web.** The banner shows parked items whether or not a sync is due,
+    with Review, which opens a "Could not be synced" list at the top of the
+    ⚙ panel's Sync tab: direction, age, reason, Open (notes here), Dismiss,
+    Dismiss all behind a confirm. Read on tab show, after a dismissal, and
+    when a poll finds the count changed.
+  - **TUI.** The status line says "⚠ … — S to review" when nothing is due;
+    the sync dialog names the first three and `a` opens
+    `tui/sync_attention.go` (enter opens the note, `d` dismisses, `D`
+    dismisses all after a confirm, scrolls past the terminal's height).
+  Checked end to end against a scripted hub in headless Chrome, and the
+  HTTP store against the live spoke; not run in a real terminal (N-090).
 
 - **N-062** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-01, `2026-1201-1922-n062-conflict-loser-push` — A conflict's losing edit was still pushed: after
