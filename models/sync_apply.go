@@ -300,7 +300,12 @@ func ApplySyncCategoryCreate(categoryGUID, name string, fragment CategoryFragmen
 		return nil, serr.Wrap(err, "failed to insert synced category")
 	}
 
-	if fragmentID, err := insertCategoryFragment(fragment); err != nil {
+	// The relay claims every field, read back from the row just written,
+	// rather than repeating the incoming fragment: a peer that receives it
+	// creates the category from it, and a relay that claims only part of a
+	// category is refused there as one (see applyIncomingCategoryChange).
+	// The note create relay above does the same.
+	if fragmentID, err := insertCategoryFragment(categorySnapshotFragment(&category, allCategoryFragmentBits)); err != nil {
 		logger.LogErr(err, "failed to record sync category create fragment", "category_guid", categoryGUID)
 	} else {
 		// Owner on the relay for the same reason as the note relays: the

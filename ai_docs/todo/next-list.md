@@ -58,19 +58,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   database, so private note text lands in plaintext there. Add the
   not-yet-sent filter, and keep bodies out of the conflict log.
 
-- **N-065** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  The hub's user-scoped pull query joins the change log to the entity row
-  (`INNER JOIN categories … AND c.created_by = ?`, same for notes). A
-  hard-deleted category has no row to join, so its delete never reaches
-  other spokes. A note that flipped privacy moved databases while its
-  earlier change rows stayed behind, so a new or lagging spoke receives only
-  the flip and can create the note from a partial fragment. Store the owner
-  on the change row and filter on that; refuse to create a note from a
-  non-full fragment. Since N-064 every newly recorded change row names its
-  owner in `change_user` (relays, compaction and the hub's own category
-  edits included); rows recorded before that still have it empty, so the
-  filter needs a backfill from the entity row where one exists.
-
 - **N-066** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   No write is atomic across its statements. A note write and its change-log
   row are separate autocommit statements with the second one's failure only
@@ -348,6 +335,32 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-065** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-01, `2026-1201-2338-n064-n065-n063-sync-ownership` — The hub's user-scoped pull joined each
+  change row to its note or category row, so a hard-deleted category's
+  delete never reached the user's other spokes, and a note that flipped
+  privacy (moving databases, its earlier rows left behind) reached a new
+  spoke as the flip alone. Done:
+  - **Filter on the change row's owner** (`change_user`) in
+    `GetUnsentChangesForPeer`, `GetUnsentCategoryChangesForPeer` and
+    `CountUnsentChangesForPeer`, which N-064 made every new row carry.
+  - **Backfill** at every open (`models/sync_change_owner.go`): a blank
+    owner is taken from the entity row in either database, soft-deleted
+    included, or from another change row for the same entity (a deleted
+    category's pushed create). Rows with neither stay blank, served to
+    nobody, as before.
+  - **No item from part of it.** A relay (operation 9) for a note or
+    category this machine lacks must claim every field (a note's five row
+    fields, body not a diff); otherwise it is a permanent refusal, which a
+    spoke repairs from the hub's full copy (N-059) and a hub answers with a
+    full resend. Hubs have recorded whole relayed creates since `2b71acc`;
+    a category create's relay is now a snapshot of the row as well.
+  Tests: `models/sync_change_owner_test.go`; the two hub-side tests fail on
+  the old join. Test fixtures that sent two-field relayed creates and
+  snapshots, a shape no hub sends, now send whole ones. Runtime check (hub
+  and three spokes): the delete reaches the second spoke, and a spoke that
+  joins after the flip gets the note whole, private, with its body and tags.
 
 - **N-064** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-01, `2026-1201-2338-n064-n065-n063-sync-ownership` — Ownership was lost in

@@ -40,19 +40,21 @@ func TestASpokesPushCarriesNoRelaysItPulled(t *testing.T) {
 	// it, a relayed privacy flip (its relay row lands in the other database),
 	// a delete, and a category create and rename.
 	pulled := []SyncChange{
+		// Relayed creates claim the whole note, as a hub records them
+		// (ApplySyncNoteCreate); a partial one is refused since N-065.
 		noteChange("n023-c1", "n023-note-a", OperationSync,
-			&NoteFragmentOutput{Bitmask: FragmentTitle | FragmentBody, Title: str("A"), Body: str("one")}),
+			&NoteFragmentOutput{Bitmask: wholeNoteFieldBits, Title: str("A"), Body: str("one")}),
 		noteChange("n023-c2", "n023-note-a", OperationSync,
 			&NoteFragmentOutput{Bitmask: FragmentBody, Body: str("two")}),
 		noteChange("n023-c3", "n023-note-b", OperationSync,
-			&NoteFragmentOutput{Bitmask: FragmentTitle | FragmentBody, Title: str("B"), Body: str("b")}),
+			&NoteFragmentOutput{Bitmask: wholeNoteFieldBits, Title: str("B"), Body: str("b")}),
 		noteChange("n023-c4", "n023-note-b", OperationSync,
 			&NoteFragmentOutput{Bitmask: FragmentIsPrivate, IsPrivate: &yes}),
 		noteChange("n023-c5", "n023-note-c", OperationCreate,
 			&NoteFragmentOutput{Bitmask: FragmentTitle, Title: str("C")}),
 		noteChange("n023-c6", "n023-note-c", OperationDelete, nil),
 		{GUID: "n023-c7", EntityType: "category", EntityGUID: "n023-cat", Operation: OperationSync,
-			Fragment: &CategoryFragmentOutput{Bitmask: CatFragmentName, Name: str("Pulled")}},
+			Fragment: &CategoryFragmentOutput{Bitmask: allCategoryFragmentBits, Name: str("Pulled")}},
 		{GUID: "n023-c8", EntityType: "category", EntityGUID: "n023-cat", Operation: OperationSync,
 			Fragment: &CategoryFragmentOutput{Bitmask: CatFragmentName, Name: str("Renamed")}},
 	}

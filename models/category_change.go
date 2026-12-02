@@ -219,11 +219,13 @@ func GetUnsentCategoryChangesForPeer(peerID string, userGUID string, limit int) 
 	var args []any
 
 	if userGUID != "" {
+		// Filtered on the change row's owner rather than joined to the
+		// category: a hard-deleted category has no row to join, so its
+		// delete never reached the user's other spokes (N-065).
 		query = `
 			SELECT cc.id, cc.guid, cc.category_guid, cc.operation, cc.category_fragment_id, cc.change_user, cc.created_at
 			FROM category_changes cc
-			INNER JOIN categories c ON cc.category_guid = c.guid AND c.created_by = ?
-			WHERE cc.id NOT IN (
+			WHERE cc.change_user = ? AND cc.id NOT IN (
 				SELECT category_change_id FROM category_change_sync_peers WHERE peer_id = ?
 			)
 			ORDER BY cc.created_at ASC, cc.id ASC`

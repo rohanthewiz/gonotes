@@ -280,16 +280,21 @@ func scanNoteChange(s scanner, c *NoteChange) error {
 
 // GetUnsentChangesForPeer retrieves note changes not yet sent to a peer,
 // across BOTH databases, oldest first, capped at limit. When userGUID is
-// non-empty the hub filters to that user's notes (multi-user isolation);
-// the join stays within each database.
+// non-empty the hub filters to that user's notes (multi-user isolation).
+//
+// The filter is the change row's own owner (change_user), not a join to the
+// note row. The join lost changes whose note row was not beside them: a
+// note that flipped privacy moves databases while its earlier change rows
+// stay behind, so a new or lagging spoke was served only the flip and built
+// the note from that fragment alone (N-065). Every row records its owner
+// since N-064, and backfillChangeOwners fills in rows from before that.
 func GetUnsentChangesForPeer(peerID string, userGUID string, limit int) ([]NoteChange, error) {
 	build := func() (string, []any) {
 		if userGUID != "" {
 			q := `
 				SELECT nc.id, nc.guid, nc.note_guid, nc.operation, nc.note_fragment_id, nc.change_user, nc.created_at
 				FROM note_changes nc
-				INNER JOIN notes n ON nc.note_guid = n.guid AND n.created_by = ?
-				WHERE nc.id NOT IN (
+				WHERE nc.change_user = ? AND nc.id NOT IN (
 					SELECT note_change_id FROM note_change_sync_peers WHERE peer_id = ?
 				)
 				ORDER BY nc.created_at ASC, nc.id ASC`

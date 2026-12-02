@@ -41,14 +41,14 @@ func TestPulledChangesTakeTheHubAccountAsOwner(t *testing.T) {
 				CreatedAt: now, Fragment: &CategoryFragmentOutput{Bitmask: CatFragmentName, Name: &catName}},
 			{GUID: "own-n1", EntityType: "note", EntityGUID: "own-note", Operation: OperationSync,
 				AuthoredAt: now, CreatedAt: now,
-				Fragment: &NoteFragmentOutput{Bitmask: FragmentTitle | FragmentBody, Title: &title, Body: &body}},
+				Fragment: &NoteFragmentOutput{Bitmask: wholeNoteFieldBits, Title: &title, Body: &body}},
 			// An update to a note this spoke lacks: refused as permanent, so
 			// the spoke repairs it from the hub's copy (the snapshot below).
 			n059Change("own-n2", "own-snap", OperationUpdate,
 				&NoteFragmentOutput{Bitmask: FragmentBody, Body: strPtr("x")}),
 		},
 		snapshots: map[string]SyncChange{"own-snap": n059Change("own-snap-c", "own-snap", OperationCreate,
-			&NoteFragmentOutput{Bitmask: FragmentTitle | FragmentBody, Title: strPtr("Snap"), Body: strPtr("b")})},
+			&NoteFragmentOutput{Bitmask: wholeNoteFieldBits, Title: strPtr("Snap"), Body: strPtr("b")})},
 	}
 	sc := ackingPullClient(t, hub)
 	if _, err := GetOrCreateSyncState(sc.config.HubURL); err != nil {

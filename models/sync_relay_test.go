@@ -122,6 +122,10 @@ func TestARelayedChangeReachesASecondMachine(t *testing.T) {
 
 	relayed := incomingNote("relay-change-0003", "relay-note-c", "Written on another spoke", "its body",
 		models.OperationSync)
+	// A hub's relay of a create claims every field of the note (see
+	// ApplySyncNoteCreate); since N-065 one that claims less does not
+	// create the note (TestAPartialRelayDoesNotCreateANote).
+	relayed.Fragment.(*models.NoteFragmentOutput).Bitmask |= models.FragmentDescription | models.FragmentTags | models.FragmentIsPrivate
 	if err := models.ApplyIncomingSyncChange(relayed); err != nil {
 		t.Fatalf("failed to apply a relayed change: %v", err)
 	}

@@ -236,7 +236,7 @@ func TestPullDoesNotAcknowledgeAPageWithATransientFailure(t *testing.T) {
 	hub := &ackingPullHub{
 		changes: []SyncChange{hubNote("pc-1", "pull-ok-1"), hubNote("pc-2", "pull-dup"), hubNote("pc-3", "pull-ok-2")},
 		snapshots: map[string]SyncChange{"pull-dup": n059Change("snap-dup", "pull-dup", OperationCreate,
-			&NoteFragmentOutput{Bitmask: FragmentTitle | FragmentBody, Title: strPtr("Dup"), Body: strPtr("b")})},
+			&NoteFragmentOutput{Bitmask: wholeNoteFieldBits, Title: strPtr("Dup"), Body: strPtr("b")})},
 	}
 	sc := ackingPullClient(t, hub)
 	insertDeletedNoteRow(t, "pull-dup")
@@ -291,7 +291,7 @@ func TestPullRepairsAChangeThatCannotApplyFromTheHubsCopy(t *testing.T) {
 			hubNote("pr-3", "pull-after"),
 		},
 		snapshots: map[string]SyncChange{"pull-fix": n059Change("snap-fix", "pull-fix", OperationCreate,
-			&NoteFragmentOutput{Bitmask: FragmentTitle | FragmentBody, Title: strPtr("Fixed"), Body: strPtr("the hub's body")})},
+			&NoteFragmentOutput{Bitmask: wholeNoteFieldBits, Title: strPtr("Fixed"), Body: strPtr("the hub's body")})},
 	}
 	sc := ackingPullClient(t, hub)
 

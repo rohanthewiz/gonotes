@@ -530,6 +530,20 @@ func applyIncomingNoteChange(change SyncChange) error {
 			return applyIncomingNoteUpdate(change, fragment)
 		}
 
+		// A relayed change creates the note here only if it carries the
+		// whole note. A relay records just the fields its edit touched, so
+		// one reaching a machine that never saw the note's create (a new
+		// spoke served a privacy flip whose earlier rows it did not get,
+		// say) would build a note from a fragment: a title and no body. That
+		// is refused as permanent instead, which a spoke repairs from the
+		// hub's full copy and a hub answers with a full resend (N-065). A
+		// genuine create is the author's whole note by definition, so it is
+		// not held to this.
+		if change.Operation == OperationSync && !isWholeNoteFragment(fragment) {
+			return permanentApplyErr(serr.New("a relayed change to a note this machine does not have " +
+				"carries only part of it; a full copy is needed: " + change.EntityGUID))
+		}
+
 		// Title is required — extract from fragment
 		title := ""
 		if fragment.Title.Valid {
@@ -596,6 +610,12 @@ func applyIncomingCategoryChange(change SyncChange) error {
 			return ApplySyncCategoryUpdate(change.EntityGUID, fragment, change.GUID)
 		}
 
+		// Same rule as for notes: a relay of a rename is not a category.
+		if change.Operation == OperationSync && fragment.Bitmask&allCategoryFragmentBits != allCategoryFragmentBits {
+			return permanentApplyErr(serr.New("a relayed change to a category this machine does not have " +
+				"carries only part of it; a full copy is needed: " + change.EntityGUID))
+		}
+
 		name := ""
 		if fragment.Name.Valid {
 			name = fragment.Name.String
@@ -622,6 +642,16 @@ func applyIncomingCategoryChange(change SyncChange) error {
 	default:
 		return permanentApplyErr(serr.New(fmt.Sprintf("unknown category operation: %d", change.Operation)))
 	}
+}
+
+// wholeNoteFieldBits are the fields stored on the note row. A fragment that
+// claims all of them, with the body as text rather than a diff, describes a
+// whole note; the categories bit is filing, which a note can lack.
+const wholeNoteFieldBits = FragmentTitle | FragmentDescription | FragmentBody | FragmentTags | FragmentIsPrivate
+
+// isWholeNoteFragment reports whether a fragment can stand in for a create.
+func isWholeNoteFragment(f NoteFragment) bool {
+	return f.Bitmask&wholeNoteFieldBits == wholeNoteFieldBits && !f.BodyIsDiff
 }
 
 // deserializeNoteFragment converts the Fragment field (which could be a
@@ -981,10 +1011,10 @@ func CountUnsentChangesForPeer(peerID string, userGUID string) (int, error) {
 		var q string
 		var args []any
 		if userGUID != "" {
+			// Owner filter on the change row, as GetUnsentChangesForPeer.
 			q = `
 				SELECT COUNT(*) FROM note_changes nc
-				INNER JOIN notes n ON nc.note_guid = n.guid AND n.created_by = ?
-				WHERE nc.operation != ? AND nc.id NOT IN (
+				WHERE nc.change_user = ? AND nc.operation != ? AND nc.id NOT IN (
 					SELECT note_change_id FROM note_change_sync_peers WHERE peer_id = ?
 				)`
 			args = []any{userGUID, OperationSync, peerID}
@@ -1016,8 +1046,7 @@ func CountUnsentChangesForPeer(peerID string, userGUID string) (int, error) {
 	if userGUID != "" {
 		catQuery = `
 			SELECT COUNT(*) FROM category_changes cc
-			INNER JOIN categories c ON cc.category_guid = c.guid AND c.created_by = ?
-			WHERE cc.operation != ? AND cc.id NOT IN (
+			WHERE cc.change_user = ? AND cc.operation != ? AND cc.id NOT IN (
 				SELECT category_change_id FROM category_change_sync_peers WHERE peer_id = ?
 			)`
 		catArgs = []any{userGUID, OperationSync, peerID}

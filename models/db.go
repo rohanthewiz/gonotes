@@ -182,6 +182,14 @@ func openDatabases(pubPath, privPath string) error {
 		return serr.Wrap(err, "failed to create private-only schema")
 	}
 
+	// Change rows recorded before they carried an owner get one now, since
+	// a hub serves each user its changes by that column (see
+	// sync_change_owner.go). Logged, not fatal: an unfilled row is served
+	// exactly as it was before the column was relied on.
+	if _, err := backfillChangeOwners(); err != nil {
+		logger.LogErr(err, "failed to fill in owners on older change rows")
+	}
+
 	logger.Info("Databases initialized",
 		"public", pubPath, "private", privPath, "private_encrypted", privDB.encrypted)
 	return nil
