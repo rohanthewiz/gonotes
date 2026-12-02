@@ -26,6 +26,12 @@ type detailScreen struct {
 
 	vp    viewport.Model
 	ready bool // viewport must not render before it has real dimensions
+
+	// changed is set when something on this screen (a flag) or above it (an
+	// edit, reported by refresh) changed the note. Back reloads the list only
+	// then: it used to reload every note with its body on every return from
+	// a note merely read (N-075).
+	changed bool
 }
 
 func newDetailScreen(sess *session, note models.Note) *detailScreen {
@@ -39,6 +45,7 @@ func (s *detailScreen) Init() tea.Cmd {
 
 // refresh re-fetches the note after an edit made on the form screen above us.
 func (s *detailScreen) refresh() tea.Cmd {
+	s.changed = true // a screen above popped with changes; the list owes a reload
 	return tea.Batch(
 		loadNoteCmd(s.sess.store, s.note.ID, s.sess.user.GUID),
 		loadNoteCategoriesCmd(s.sess.store, s.note.ID, s.sess.user.GUID),
@@ -159,6 +166,7 @@ func (s *detailScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 		if msg.note != nil {
 			s.note = *msg.note
+			s.changed = true
 			s.layout()
 		}
 		return s, nil
@@ -199,8 +207,9 @@ func (s *detailScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 	case tea.KeyPressMsg:
 		switch {
 		case key.Matches(msg, keys.Back, keys.Quit):
-			// Pop with refresh: a flag toggle here should show in the list.
-			return s, pop(true)
+			// Pop with refresh only when the note changed here: a flag toggle
+			// should show in the list; a note only read changes nothing.
+			return s, pop(s.changed)
 		case key.Matches(msg, keys.Edit):
 			// Claim first, open second — the same order browse uses. The form
 			// is pushed from the reply (see lockAcquiredMsg below).

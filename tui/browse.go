@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"regexp"
 	"strings"
 
 	"gonotes/models"
@@ -112,6 +113,9 @@ const listWidthFraction = 0.4
 type noteItem struct {
 	note   models.Note
 	heldBy string
+	// filterValue is FilterValue computed once (newNoteItem); "" falls back
+	// to building it on the call.
+	filterValue string
 }
 
 func (i noteItem) Title() string {
@@ -167,10 +171,32 @@ const filterSep = "\x00"
 // 2000th byte falls inside a multi-byte character would match slightly
 // differently than the same note one character shorter. Rare and silent, which
 // is precisely why it is worth not having.
+//
+// It is computed once per item (newNoteItem), not per call: bubbles asks every
+// item for it on every keystroke of the filter prompt, and building it meant
+// slicing every body by runes and, in notesFilter, lowercasing every body,
+// each time (N-075). The body half is stored lowercased and without embedded
+// images (data: URIs, long runs of base64 that are not text and gave false
+// hits on short terms), which is all notesFilter's substring search needs.
 func (i noteItem) FilterValue() string {
-	body := truncateRunes(i.note.Body.String, filterBodyRunes)
-	return i.note.Title + " " + i.note.Tags.String + " " + i.note.Description.String +
-		filterSep + body
+	if i.filterValue != "" {
+		return i.filterValue
+	}
+	return noteFilterValue(i.note)
+}
+
+// noteFilterValue builds a note's FilterValue; see FilterValue.
+func noteFilterValue(n models.Note) string {
+	body := strings.ToLower(dataURIRe.ReplaceAllString(truncateRunes(n.Body.String, filterBodyRunes), " "))
+	return n.Title + " " + n.Tags.String + " " + n.Description.String + filterSep + body
+}
+
+// dataURIRe matches an embedded image (a base64 data: URI).
+var dataURIRe = regexp.MustCompile(`(?i)data:[a-z]+/[a-z0-9.+-]+;base64,[a-z0-9+/=]+`)
+
+// newNoteItem builds a list row with its filter text computed once.
+func newNoteItem(n models.Note, heldBy string) noteItem {
+	return noteItem{note: n, heldBy: heldBy, filterValue: noteFilterValue(n)}
 }
 
 // notesFilter is the note list's filter, replacing bubbles' DefaultFilter.
@@ -237,10 +263,11 @@ func notesFilter(term string, targets []string) []list.Rank {
 // All tokens rather than any: multi-word queries narrow, which is what a second
 // word is typed for. Order is not required — "release checklist" finds a note
 // that says "checklist for the release" — a search box is not a phrase query.
+//
+// s is the FilterValue's body half, already lowercased once per note
+// (noteFilterValue), so only the tokens are lowered here.
 func containsAllFold(s string, tokens []string) bool {
-	// Lowered once per note, not once per token: the body is the long side, and
-	// this runs for every note on every keystroke of the filter prompt.
-	lower := strings.ToLower(s)
+	lower := s
 	for _, tok := range tokens {
 		if !strings.Contains(lower, strings.ToLower(tok)) {
 			return false
@@ -540,7 +567,7 @@ func (s *browseScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 		items := make([]list.Item, 0, len(msg.notes))
 		for _, n := range msg.notes {
-			items = append(items, noteItem{note: n, heldBy: s.heldBy(n.ID)})
+			items = append(items, newNoteItem(n, s.heldBy(n.ID)))
 		}
 		s.list.Title = s.title()
 
@@ -618,7 +645,7 @@ func (s *browseScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		}
 		items := make([]list.Item, 0, len(msg.notes))
 		for _, n := range msg.notes {
-			items = append(items, noteItem{note: n, heldBy: s.heldBy(n.ID)})
+			items = append(items, newNoteItem(n, s.heldBy(n.ID)))
 		}
 		s.list.Title = s.title()
 		return s, tea.Batch(
@@ -910,8 +937,16 @@ func (s *browseScreen) previewView() string {
 		if strings.TrimSpace(n.Body.String) == "" {
 			content = dimStyle.Render("(this note has no body)")
 		} else {
+			// Only what the pane can show is rendered: it shows one screenful,
+			// and rendering a long note whole through glamour on every
+			// selection change was most of the cost of moving the cursor
+			// (N-075). The detail view renders the whole note.
+			head, cut := previewHead(n.Body.String, s.sess.height)
 			content = renderMarkdownCached(
-				noteCacheKey(n.ID, n.UpdatedAt.Unix()), n.Body.String, inner)
+				noteCacheKey(n.ID, n.UpdatedAt.Unix())+":head", head, inner)
+			if cut {
+				content += "\n" + dimStyle.Render("… (enter to read the whole note)")
+			}
 		}
 		body = title + "\n" + meta + "\n\n" + content
 	}
@@ -925,3 +960,27 @@ func (s *browseScreen) previewView() string {
 var _ screen = (*browseScreen)(nil)
 var _ refresher = (*browseScreen)(nil)
 var _ restyler = (*browseScreen)(nil)
+
+// previewHead returns the start of a body, enough to fill a pane of the given
+// height several times over even after wrapping and markdown spacing, and
+// whether anything was cut. It cuts at a line boundary.
+func previewHead(body string, height int) (string, bool) {
+	maxLines := max(height*2, 20)
+	const maxBytes = 16 << 10
+	lines := 0
+	for i := 0; i < len(body); i++ {
+		if i >= maxBytes {
+			if j := strings.LastIndexByte(body[:i], '\n'); j > 0 {
+				return body[:j], true
+			}
+			return truncateRunes(body, maxBytes), true
+		}
+		if body[i] == '\n' {
+			lines++
+			if lines >= maxLines {
+				return body[:i], true
+			}
+		}
+	}
+	return body, false
+}

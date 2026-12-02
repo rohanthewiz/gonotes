@@ -45,21 +45,27 @@ import (
 // and View. Phase 6's host theme arrives on a socket goroutine and is routed
 // through a message for exactly this reason.
 
-// mdCacheKey identifies a rendering context. Two notes rendered at the same
-// width under the same palette share a renderer; change either and both caches
-// are rebuilt.
-type mdCacheKey struct {
+// Both caches hold several widths at once (N-075). They used to hold one: the
+// browse preview and the detail view wrap at different widths, so opening a
+// note dropped the preview's rendered output and its renderer, and coming back
+// dropped the detail's, every time.
+var (
+	mdRenderers   = map[int]*glamour.TermRenderer{} // by wrap width
+	mdRenderersAt uint64                            // palette generation they were built under
+
+	mdOutput   = map[mdOutputKey]string{}
+	mdOutputAt uint64 // palette generation the output was rendered under
+)
+
+// mdOutputKey identifies one rendering: a caller's id at a wrap width.
+type mdOutputKey struct {
+	id    string
 	width int
-	gen   uint64
 }
 
-var (
-	mdRenderer    *glamour.TermRenderer
-	mdRendererKey mdCacheKey
-
-	mdOutput    = map[string]string{}
-	mdOutputKey mdCacheKey
-)
+// mdRendererCap bounds the renderer cache: a couple of widths are in use at a
+// time (preview, detail), and a resize adds one.
+const mdRendererCap = 4
 
 // mdOutputCap bounds the output cache. A browse session over a few hundred
 // notes would otherwise hold every body it ever previewed in rendered form,
@@ -72,9 +78,14 @@ const mdOutputCap = 64
 // markdownRenderer returns a renderer for the given wrap width, building one
 // only when the width or the palette has changed since the last call.
 func markdownRenderer(width int) *glamour.TermRenderer {
-	k := mdCacheKey{width: width, gen: paletteGen}
-	if mdRenderer != nil && mdRendererKey == k {
-		return mdRenderer
+	// Start over on a palette change, or when a new width would overflow
+	// the cap (dropped wholesale, like the output cache below).
+	if mdRenderersAt != paletteGen || (mdRenderers[width] == nil && len(mdRenderers) >= mdRendererCap) {
+		mdRenderers = map[int]*glamour.TermRenderer{}
+		mdRenderersAt = paletteGen
+	}
+	if r := mdRenderers[width]; r != nil {
+		return r
 	}
 	r, err := glamour.NewTermRenderer(
 		glamour.WithStyles(glamourStyle(pal)),
@@ -85,7 +96,7 @@ func markdownRenderer(width int) *glamour.TermRenderer {
 		// raw text for this frame.
 		return nil
 	}
-	mdRenderer, mdRendererKey = r, k
+	mdRenderers[width] = r
 	return r
 }
 
@@ -111,16 +122,16 @@ func renderMarkdown(body string, width int) string {
 // change. Callers that render one-off text should use renderMarkdown.
 func renderMarkdownCached(id, body string, width int) string {
 	w := markdownWrapWidth(width)
-	k := mdCacheKey{width: w, gen: paletteGen}
-	if mdOutputKey != k || len(mdOutput) > mdOutputCap {
-		mdOutput = map[string]string{}
-		mdOutputKey = k
+	if mdOutputAt != paletteGen || len(mdOutput) > mdOutputCap {
+		mdOutput = map[mdOutputKey]string{}
+		mdOutputAt = paletteGen
 	}
-	if out, ok := mdOutput[id]; ok {
+	k := mdOutputKey{id: id, width: w}
+	if out, ok := mdOutput[k]; ok {
 		return out
 	}
 	out := renderMarkdown(body, width)
-	mdOutput[id] = out
+	mdOutput[k] = out
 	return out
 }
 

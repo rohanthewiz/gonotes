@@ -56,13 +56,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   log size; replace with a per-peer high-water mark or an anti-join before
   the log reaches tens of thousands of rows. Not benchmarked.
 
-- **N-075** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  TUI costs that grow with the library. Every "back" from a note reloads all
-  notes with bodies, changed or not. The `/` filter converts and lowercases
-  every body on each keystroke. The preview pane renders the whole note
-  through glamour inside `View()` and shows one screenful, and its cache is
-  dropped whenever the detail view's different wrap width is used.
-
 - **N-080** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Smaller TUI reliability items. "Sync now" over HTTP uses the 15s client
   while the server syncs synchronously (30s per hub request), so a slow hub
@@ -210,6 +203,24 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-075** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0103-n075-n081-n080-tui-costs-help-reliability` — TUI costs that grew with the
+  library. Done:
+  - **Back from a note** reloads the list only when the note changed there
+    (a flag toggle) or above it (an edit, seen through `refresh`):
+    `detailScreen.changed`, `pop(s.changed)`.
+  - **`/` filter:** each row's `FilterValue` is built once
+    (`newNoteItem`/`noteFilterValue`), with the body slice lowercased and
+    embedded `data:` images removed, so a keystroke lowercases only the
+    query (`containsAllFold`).
+  - **Preview pane** renders only `previewHead` of the body (2× the pane
+    height in lines, 16 KB at most, cut on a line) with a "… enter to read
+    the whole note" line; the detail view renders it all.
+  - **Markdown caches** hold several widths (renderers by width, output by
+    id and width), so the preview and the detail view no longer evict each
+    other.
+  Tests: `tui/costs_test.go`.
 
 - **N-079** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0050-n085-n078-n079-backups-tui-replies` — TUI, with a `/` filter applied, any
