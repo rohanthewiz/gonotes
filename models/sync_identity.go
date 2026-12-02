@@ -148,6 +148,53 @@ func currentHubState() (HubIdentity, bool, error) {
 	return best, found, nil
 }
 
+// hubUserGUIDFor returns the hub user GUID recorded for hubURL (see
+// RecordHubIdentity), or "" when that hub has not been logged in to yet.
+// Looked up by URL rather than through currentHubState, because the caller is
+// the sync client for that hub and wants that hub's account, not whichever
+// row was stamped last.
+func hubUserGUIDFor(hubURL string) (string, error) {
+	var guid sql.NullString
+	err := pubDB.QueryRow(`SELECT hub_user_guid FROM sync_state WHERE hub_url = ?`, hubURL).Scan(&guid)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", serr.Wrap(err, "failed to read the hub user GUID", "hub_url", hubURL)
+	}
+	return guid.String, nil
+}
+
+// AdoptOrphanedSyncedRows gives notes and categories that have no owner
+// (created_by NULL) to the hub account this spoke syncs as, and reports how
+// many it changed.
+//
+// On a spoke such rows come from sync: changes pulled before the spoke
+// stamped them with its hub account arrived with an empty change_user (the
+// hub recorded relays, compacted snapshots and its own category edits that
+// way), and were created under nobody. Every read filters on created_by, so
+// they were invisible, and filing under a missing category's name made a
+// duplicate (N-064). Registration's MigrateOrphaned* only ever ran once, for
+// the first account, which hid the defect whenever that account was created
+// after the first pull.
+//
+// The only other source of ownerless rows is data from before accounts
+// existed, which that first registration already hands to its account, and
+// on a spoke that account is the sync account (it is born with, or adopts,
+// the hub GUID). Safe to run on every login: once a row has an owner it no
+// longer matches.
+func AdoptOrphanedSyncedRows(hubUserGUID string) (int, error) {
+	if hubUserGUID == "" {
+		return 0, nil
+	}
+	notes, err := MigrateOrphanedNotes(hubUserGUID)
+	if err != nil {
+		return notes, err
+	}
+	cats, err := MigrateOrphanedCategories(hubUserGUID)
+	return notes + cats, err
+}
+
 // MarkCurrentHub stamps hubURL's sync_state row as the most recently active,
 // making it the current hub for identity lookups. NewSyncClient calls it at
 // startup. Without it, a spoke switched back to a hub it used before would

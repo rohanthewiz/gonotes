@@ -290,8 +290,12 @@ func recordCategoryCreateChange(category Category, input CategoryInput) {
 		logger.LogErr(err, "failed to record category create fragment", "category_guid", category.GUID)
 		return
 	}
+	// The owner goes on the change row. It used to be left empty, and a peer
+	// creates the category from change.User, so a spoke filed it under nobody
+	// (created_by NULL), where every category read, filtered on created_by,
+	// could not see it (N-064).
 	if err := insertCategoryChange(GenerateChangeGUID(), category.GUID, OperationCreate,
-		sql.NullInt64{Int64: fragmentID, Valid: true}, ""); err != nil {
+		sql.NullInt64{Int64: fragmentID, Valid: true}, category.CreatedBy.String); err != nil {
 		logger.LogErr(err, "failed to record category create change", "category_guid", category.GUID)
 	}
 }
@@ -309,15 +313,17 @@ func recordCategoryUpdateChange(existing Category, updated Category, input Categ
 		return
 	}
 	if err := insertCategoryChange(GenerateChangeGUID(), updated.GUID, OperationUpdate,
-		sql.NullInt64{Int64: fragmentID, Valid: true}, ""); err != nil {
+		sql.NullInt64{Int64: fragmentID, Valid: true}, existing.CreatedBy.String); err != nil {
 		logger.LogErr(err, "failed to record category update change", "category_guid", updated.GUID)
 	}
 }
 
-// recordCategoryDeleteChange records a delete change (no fragment).
-func recordCategoryDeleteChange(categoryGUID string) {
+// recordCategoryDeleteChange records a delete change (no fragment). owner is
+// the deleted category's created_by, passed in because the row is already
+// gone when this runs.
+func recordCategoryDeleteChange(categoryGUID, owner string) {
 	if err := insertCategoryChange(GenerateChangeGUID(), categoryGUID, OperationDelete,
-		sql.NullInt64{}, ""); err != nil {
+		sql.NullInt64{}, owner); err != nil {
 		logger.LogErr(err, "failed to record category delete change", "category_guid", categoryGUID)
 	}
 }
@@ -383,7 +389,8 @@ func recordNoteCategoryMappingChange(noteID int64) {
 	}
 
 	var noteGUID string
-	if err := en.QueryRow(`SELECT guid FROM notes WHERE id = ? AND deleted_at IS NULL`, noteID).Scan(&noteGUID); err != nil {
+	var owner sql.NullString
+	if err := en.QueryRow(`SELECT guid, created_by FROM notes WHERE id = ? AND deleted_at IS NULL`, noteID).Scan(&noteGUID, &owner); err != nil {
 		logger.LogErr(err, "failed to get note GUID for category mapping change", "note_id", noteID)
 		return
 	}
@@ -405,7 +412,7 @@ func recordNoteCategoryMappingChange(noteID int64) {
 		return
 	}
 	if err := insertNoteChange(en, GenerateChangeGUID(), noteGUID, OperationUpdate,
-		sql.NullInt64{Int64: fragmentID, Valid: true}, ""); err != nil {
+		sql.NullInt64{Int64: fragmentID, Valid: true}, owner.String); err != nil {
 		logger.LogErr(err, "failed to record category mapping change", "note_guid", noteGUID)
 	}
 }

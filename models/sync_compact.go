@@ -225,6 +225,7 @@ func compactNoteGroupAs(noteGUID string, grp []NoteChange, plan groupPlan) (bool
 	// A net delete has no note to ask, so it inherits the last change's home.
 	en := engineForID(last.ID)
 
+	owner := "" // the note's created_by, when there is a note to read it from
 	if operation != OperationDelete {
 		note, err := GetNoteByGUID(noteGUID)
 		if err != nil {
@@ -235,6 +236,7 @@ func compactNoteGroupAs(noteGUID string, grp []NoteChange, plan groupPlan) (bool
 			// data disagree, and rewriting is not how that gets resolved.
 			return false, nil
 		}
+		owner = note.CreatedBy.String
 		en = engineForNoteID(note.ID)
 		if en == nil {
 			return false, serr.New("could not resolve database for note " + noteGUID)
@@ -255,13 +257,13 @@ func compactNoteGroupAs(noteGUID string, grp []NoteChange, plan groupPlan) (bool
 		fragmentID = sql.NullInt64{Int64: id, Valid: true}
 	}
 
-	// The replacement takes the last change's timestamp and author: it stands
-	// in for that change, and AuthoredAt (which drives last-writer-wins on the
-	// hub) is read from the note itself, not from here.
-	user := ""
-	if last.User.Valid {
-		user = last.User.String
-	}
+	// The replacement takes the last change's timestamp; AuthoredAt (which
+	// drives last-writer-wins on the hub) is read from the note itself, not
+	// from here. Its author is the note's owner, not the last change's user:
+	// relay rows were once recorded with no user, and a compacted create
+	// (or full snapshot) that inherited that left a new peer creating the
+	// note under nobody (N-064).
+	user := compactedChangeOwner(owner, func(i int) sql.NullString { return grp[i].User }, len(grp))
 	changeGUID := GenerateChangeGUID()
 	if err := insertNoteChangeAt(en, changeGUID, noteGUID, operation, fragmentID, user, plan.createdAt); err != nil {
 		return false, serr.Wrap(err, "failed to insert compacted note change")
@@ -387,6 +389,24 @@ func noteSnapshotFragment(note *Note, bitmask int16) (NoteFragment, error) {
 		fragment.Categories = sql.NullString{String: mappingsJSON, Valid: true}
 	}
 	return fragment, nil
+}
+
+// compactedChangeOwner picks the user a compacted change is recorded under:
+// the entity's owner when it is known, otherwise the most recent change in
+// the group that names one (a net delete has no entity left to ask, and its
+// group may end in a relay row recorded before relays carried an owner).
+// userAt reads the group's i-th change user, so one helper serves both the
+// note and the category change types.
+func compactedChangeOwner(owner string, userAt func(int) sql.NullString, n int) string {
+	if owner != "" {
+		return owner
+	}
+	for i := n - 1; i >= 0; i-- {
+		if u := userAt(i); u.Valid && u.String != "" {
+			return u.String
+		}
+	}
+	return ""
 }
 
 // insertNoteChangeAt is insertNoteChange with an explicit created_at. The
@@ -575,7 +595,6 @@ func compactCategoryGroup(categoryGUID string, grp []CategoryChange) (bool, erro
 // compactCategoryGroupAs rewrites one category's group as a single change,
 // following plan.
 func compactCategoryGroupAs(categoryGUID string, grp []CategoryChange, plan groupPlan) (bool, error) {
-	last := grp[len(grp)-1]
 	operation := plan.operation
 
 	settled, err := peersHoldingAllCategoryChanges(grp)
@@ -584,6 +603,7 @@ func compactCategoryGroupAs(categoryGUID string, grp []CategoryChange, plan grou
 	}
 
 	var fragmentID sql.NullInt64
+	owner := "" // the category's created_by, when it still exists
 	if operation != OperationDelete {
 		category, err := GetCategoryByGUID(categoryGUID)
 		if err != nil {
@@ -592,6 +612,7 @@ func compactCategoryGroupAs(categoryGUID string, grp []CategoryChange, plan grou
 		if category == nil {
 			return false, nil // gone without a delete change; leave the log alone
 		}
+		owner = category.CreatedBy.String
 
 		bitmask := unionCategoryBitmask(grp, operation)
 		if plan.fullSnapshot {
@@ -605,10 +626,8 @@ func compactCategoryGroupAs(categoryGUID string, grp []CategoryChange, plan grou
 		fragmentID = sql.NullInt64{Int64: id, Valid: true}
 	}
 
-	user := ""
-	if last.User.Valid {
-		user = last.User.String
-	}
+	// Owner first, as on the note side.
+	user := compactedChangeOwner(owner, func(i int) sql.NullString { return grp[i].User }, len(grp))
 	changeGUID := GenerateChangeGUID()
 	if err := insertCategoryChangeAt(changeGUID, categoryGUID, operation, fragmentID, user, plan.createdAt); err != nil {
 		return false, serr.Wrap(err, "failed to insert compacted category change")

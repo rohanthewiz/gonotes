@@ -894,6 +894,33 @@ func (sc *SyncClient) adoptHubIdentity(hubUserGUID, hubUsername string) {
 		logger.LogErr(err, "failed to align the local user with its hub identity",
 			"username", hubUsername)
 	}
+	// Repair rows an earlier pull created under nobody; see
+	// AdoptOrphanedSyncedRows and pulledChangeOwner.
+	if n, err := AdoptOrphanedSyncedRows(hubUserGUID); err != nil {
+		logger.LogErr(err, "failed to give ownerless synced rows to the hub account")
+	} else if n > 0 {
+		logger.Info("Gave notes and categories that sync had created with no owner to the sync account",
+			"rows", n, "username", hubUsername)
+	}
+}
+
+// pulledChangeOwner is the user every change pulled from the hub is applied
+// as: the hub account this spoke logged in as, or "" when none is recorded
+// (then the change's own user is kept).
+//
+// The hub serves a spoke only its own account's changes (the pull query
+// filters on the authenticated user), so this is always the right owner. The
+// change's user field is not: the hub records relays, compacted snapshots
+// and its own category edits with no user, and a spoke that created an item
+// from such a change filed it under nobody (N-064). This mirrors the hub's
+// push handler, which stamps every pushed change with the authenticated user
+// whatever the spoke put there (ApplyPushedChanges).
+func (sc *SyncClient) pulledChangeOwner() string {
+	guid, err := hubUserGUIDFor(sc.config.HubURL)
+	if err != nil {
+		logger.LogErr(err, "failed to read the hub account for pulled changes")
+	}
+	return guid
 }
 
 // registerWithInviteToken sends a registration request to the hub using the
@@ -1029,6 +1056,7 @@ func (sc *SyncClient) pullChanges(ctx context.Context) error {
 	// without a lookup per applied change. A failed read only means a stale
 	// issue lingers until the next cycle.
 	pullIssues := map[string]bool{}
+	owner := sc.pulledChangeOwner() // read once: the login before this pull recorded it
 	if open, err := ListSyncIssues(sc.peerID, SyncIssuePull, ""); err != nil {
 		logger.LogErr(err, "failed to read open pull issues")
 	} else {
@@ -1089,6 +1117,9 @@ func (sc *SyncClient) pullChanges(ctx context.Context) error {
 
 		// Apply each change with conflict detection
 		for _, change := range changes {
+			if owner != "" {
+				change.User = owner
+			}
 			key := syncIssueKey(change.EntityType, change.EntityGUID)
 			err := sc.applyChangeWithConflictDetection(change)
 			if err == nil {
@@ -1226,6 +1257,9 @@ func (sc *SyncClient) applyHubSnapshot(ctx context.Context, entityType, entityGU
 		return serr.New("the hub answered with a snapshot of a different item", "entity_guid", snap.EntityGUID)
 	}
 	snap.Operation = OperationSync
+	if owner := sc.pulledChangeOwner(); owner != "" {
+		snap.User = owner // the snapshot's owner on this spoke, as for a pulled change
+	}
 	if err := ApplyIncomingSyncChange(snap); err != nil {
 		return err
 	}

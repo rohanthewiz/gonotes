@@ -58,17 +58,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   database, so private note text lands in plaintext there. Add the
   not-yet-sent filter, and keep bodies out of the conflict log.
 
-- **N-064** · raised `2026-1118-1516-reliability-perf-usability-review` · value high
-  Ownership may be lost in transit. Category change rows are recorded with
-  an empty user, so a spoke applies pulled categories with `created_by`
-  NULL, and every category read filters on `created_by`: the category is
-  invisible and filing under its name creates a duplicate. Update and delete
-  relays, and hub-compacted snapshots, carry the same empty user for notes.
-  `MigrateOrphaned*` at first registration may be masking this. **Needs a
-  runtime check first** (hub plus a spoke that registers before its first
-  pull); if it reproduces, stamp incoming changes with the recorded hub user
-  GUID and record the owner on relay and compaction rows.
-
 - **N-065** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   The hub's user-scoped pull query joins the change log to the entity row
   (`INNER JOIN categories … AND c.created_by = ?`, same for notes). A
@@ -77,7 +66,10 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   earlier change rows stayed behind, so a new or lagging spoke receives only
   the flip and can create the note from a partial fragment. Store the owner
   on the change row and filter on that; refuse to create a note from a
-  non-full fragment.
+  non-full fragment. Since N-064 every newly recorded change row names its
+  owner in `change_user` (relays, compaction and the hub's own category
+  edits included); rows recorded before that still have it empty, so the
+  filter needs a backfill from the entity row where one exists.
 
 - **N-066** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   No write is atomic across its statements. A note write and its change-log
@@ -356,6 +348,30 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-064** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-01, `2026-1201-2338-n064-n065-n063-sync-ownership` — Ownership was lost in
+  transit. **Confirmed at runtime** (a scratch hub and two spokes, each
+  registered before its first pull): the hub's category reached spoke 1
+  invisible, so the note filed under it showed no categories, and spoke 2
+  saw neither that category nor spoke 1's relayed one. Done:
+  - **The spoke stamps what it pulls.** Every pulled change, and the hub's
+    full copy fetched for a repair, is applied as the hub account the spoke
+    logged in as (`pulledChangeOwner`, `models/sync_client.go`), mirroring
+    the hub's push handler. The hub only serves a spoke its own account's
+    changes, so that is always the right owner.
+  - **Rows name their owner.** The hub's own category create, update and
+    delete rows, a note's refiling row, every relay recorded by
+    `ApplySync*`, and compacted changes (`compactedChangeOwner`: the item's
+    owner, else the latest change that names one) now carry it in
+    `change_user`.
+  - **Repair.** `AdoptOrphanedSyncedRows` gives ownerless notes and
+    categories to the hub account at each login. Checked on an upgrade: an
+    old hub and old spoke leave the category invisible; the new spoke binary
+    on the same data shows it and logs one row adopted.
+  Tests: `models/sync_owner_test.go` (pull stamping, including the
+  snapshot repair; owner on every row kind; compaction; the repair). The
+  first two fail without the fix. The runtime check passes after it.
 
 - **N-067** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-01, `2026-1201-2328-n067-unsaved-edit-guard` — The web form dropped unsaved edits without asking

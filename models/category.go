@@ -297,7 +297,7 @@ func DeleteCategory(id int64, userGUID string) error {
 	}
 
 	// Record change for sync (non-blocking).
-	recordCategoryDeleteChange(existing.GUID)
+	recordCategoryDeleteChange(existing.GUID, existing.CreatedBy.String)
 
 	return nil
 }

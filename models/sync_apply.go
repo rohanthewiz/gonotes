@@ -238,8 +238,12 @@ func ApplySyncNoteUpdate(noteGUID string, fragment NoteFragment, authoredAt time
 	if fragmentID, err := insertNoteFragment(dst, relay); err != nil {
 		logger.LogErr(err, "failed to record sync update fragment", "note_guid", noteGUID)
 	} else {
+		// The relay carries the note's owner. A peer that does not have the
+		// note yet creates it from this row (operation 9 lands as a create
+		// there), taking created_by from change_user; an empty one filed it
+		// under nobody, invisible to every user (N-064).
 		if err := insertNoteChange(dst, relayChangeGUID(originChangeGUID), noteGUID, OperationSync,
-			sql.NullInt64{Int64: fragmentID, Valid: true}, ""); err != nil {
+			sql.NullInt64{Int64: fragmentID, Valid: true}, existing.CreatedBy.String); err != nil {
 			logger.LogErr(err, "failed to record sync update change", "note_guid", noteGUID)
 		}
 	}
@@ -270,7 +274,7 @@ func ApplySyncNoteDelete(noteGUID, originChangeGUID string) error {
 	}
 
 	if err := insertNoteChange(en, relayChangeGUID(originChangeGUID), noteGUID, OperationDelete,
-		sql.NullInt64{}, ""); err != nil {
+		sql.NullInt64{}, existing.CreatedBy.String); err != nil {
 		logger.LogErr(err, "failed to record sync delete change", "note_guid", noteGUID)
 	}
 	return nil
@@ -299,8 +303,10 @@ func ApplySyncCategoryCreate(categoryGUID, name string, fragment CategoryFragmen
 	if fragmentID, err := insertCategoryFragment(fragment); err != nil {
 		logger.LogErr(err, "failed to record sync category create fragment", "category_guid", categoryGUID)
 	} else {
+		// Owner on the relay for the same reason as the note relays: the
+		// next peer creates the category from it.
 		if err := insertCategoryChange(relayChangeGUID(originChangeGUID), categoryGUID, OperationSync,
-			sql.NullInt64{Int64: fragmentID, Valid: true}, ""); err != nil {
+			sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
 			logger.LogErr(err, "failed to record sync category create change", "category_guid", categoryGUID)
 		}
 	}
@@ -336,7 +342,8 @@ func ApplySyncCategoryUpdate(categoryGUID string, fragment CategoryFragment, ori
 	// operation 9, creates the category instead). Checked by lookup rather
 	// than RowsAffected, which an engine may report as rows changed rather
 	// than rows matched.
-	if existing, err := GetCategoryByGUID(categoryGUID); err != nil {
+	existing, err := GetCategoryByGUID(categoryGUID)
+	if err != nil {
 		return serr.Wrap(err, "failed to get existing category for sync update")
 	} else if existing == nil {
 		return permanentApplyErr(serr.New("category not found for sync update: " + categoryGUID))
@@ -355,7 +362,7 @@ func ApplySyncCategoryUpdate(categoryGUID string, fragment CategoryFragment, ori
 		logger.LogErr(err, "failed to record sync category update fragment", "category_guid", categoryGUID)
 	} else {
 		if err := insertCategoryChange(relayChangeGUID(originChangeGUID), categoryGUID, OperationSync,
-			sql.NullInt64{Int64: fragmentID, Valid: true}, ""); err != nil {
+			sql.NullInt64{Int64: fragmentID, Valid: true}, existing.CreatedBy.String); err != nil {
 			logger.LogErr(err, "failed to record sync category update change", "category_guid", categoryGUID)
 		}
 	}
@@ -364,12 +371,21 @@ func ApplySyncCategoryUpdate(categoryGUID string, fragment CategoryFragment, ori
 
 // ApplySyncCategoryDelete deletes a category from sync (public database).
 func ApplySyncCategoryDelete(categoryGUID, originChangeGUID string) error {
+	// Read before deleting, so the relay can name the owner. A failed read
+	// only costs the relay its owner; the delete itself still proceeds.
+	owner := ""
+	if existing, err := GetCategoryByGUID(categoryGUID); err != nil {
+		logger.LogErr(err, "failed to read category owner before a sync delete", "category_guid", categoryGUID)
+	} else if existing != nil {
+		owner = existing.CreatedBy.String
+	}
+
 	if _, err := pubDB.Exec(`DELETE FROM categories WHERE guid = ?`, categoryGUID); err != nil {
 		return serr.Wrap(err, "failed to delete synced category")
 	}
 
 	if err := insertCategoryChange(relayChangeGUID(originChangeGUID), categoryGUID, OperationDelete,
-		sql.NullInt64{}, ""); err != nil {
+		sql.NullInt64{}, owner); err != nil {
 		logger.LogErr(err, "failed to record sync category delete change", "category_guid", categoryGUID)
 	}
 	return nil
