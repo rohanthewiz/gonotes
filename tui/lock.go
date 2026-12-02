@@ -191,6 +191,10 @@ type leaseKeeper struct {
 
 	stop     chan struct{}
 	stopOnce sync.Once
+
+	// beat is the renewal interval: models.LockHeartbeat, shortened only by
+	// tests.
+	beat time.Duration
 }
 
 // startLeaseKeeper begins renewing noteID's lease every models.LockHeartbeat.
@@ -207,37 +211,48 @@ func startLeaseKeeper(store Store, noteID int64) *leaseKeeper {
 		noteID: noteID,
 		lost:   make(chan *models.NoteLock, 1),
 		stop:   make(chan struct{}),
+		beat:   models.LockHeartbeat,
 	}
 	go k.run()
 	return k
 }
 
 func (k *leaseKeeper) run() {
-	ticker := time.NewTicker(models.LockHeartbeat)
+	ticker := time.NewTicker(k.beat)
 	defer ticker.Stop()
+	// lost is closed on every exit, a Stop included: watch() blocks on it,
+	// and a channel left open on Stop kept one goroutine per edit form
+	// waiting forever (N-080).
+	defer close(k.lost)
 
 	for {
 		select {
 		case <-k.stop:
 			return
 		case <-ticker.C:
-			if _, err := k.store.RenewNoteLock(k.noteID); err != nil {
-				// A renewal can fail for two very different reasons and the
-				// keeper cannot always tell them apart: the lease is genuinely
-				// gone (stolen, expired), or the server was briefly unreachable.
-				// Both are reported as lost, and that is the safe direction —
-				// telling the user their lock may be gone when it is not costs
-				// them a glance at a banner, while the reverse costs them their
-				// text. The lease is re-acquirable either way; see the banner's
-				// retake action.
-				holder, _ := k.store.GetNoteLock(k.noteID)
-				select {
-				case k.lost <- holder:
-				default:
-				}
-				close(k.lost)
-				return
+			_, err := k.store.RenewNoteLock(k.noteID)
+			if err == nil {
+				continue
 			}
+			// Two very different failures. The server answered that this
+			// session no longer holds the lease (it lapsed, or was taken):
+			// that is final, and the form is told. Or the server could not be
+			// reached: the keeper used to report that as lost too and stop
+			// renewing for good, so one dropped request left the form
+			// unprotected for the rest of the edit (N-080). Now it tries
+			// again on the next beat; if the outage outlasts the lease, the
+			// first renewal that gets through is refused, and reported then.
+			if !errors.Is(err, models.ErrLockNotHeld) {
+				if _, held := lockedBy(err); !held {
+					continue
+				}
+			}
+			holder, _ := k.store.GetNoteLock(k.noteID)
+			select {
+			case k.lost <- holder:
+			default:
+			}
+			return
 		}
 	}
 }

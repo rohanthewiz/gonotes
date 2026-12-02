@@ -56,16 +56,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   log size; replace with a per-peer high-water mark or an anti-join before
   the log reaches tens of thousands of rows. Not benchmarked.
 
-- **N-080** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  Smaller TUI reliability items. "Sync now" over HTTP uses the 15s client
-  while the server syncs synchronously (30s per hub request), so a slow hub
-  reads as "Sync failed" while the cycle continues. The sync-due dialog can
-  open while typing in the `/` prompt, and the next key answers it.
-  `$EDITOR` values with arguments (`code -w`) fail, and a non-zero editor
-  exit deletes the temp file unread. The lease keeper stops for good after
-  one failed renew, its "saving is blocked" banner is not enforced, and one
-  goroutine leaks per edit form. The token cache is not keyed by server URL.
-
 - **N-082** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Web keyboard and feedback gaps: list rows are not focusable and have no
   arrow navigation; every toast, including the lease-lost warning, vanishes
@@ -197,6 +187,26 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-080** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0103-n075-n081-n080-tui-costs-help-reliability` — Smaller TUI reliability items.
+  Done:
+  - **Sync now over HTTP** runs on the slow client (`hcSlow`), so a slow
+    hub no longer reads as "Sync failed" while the cycle goes on.
+  - **The sync-due dialog** does not open while the top screen is taking
+    text (the `/` prompt); the next poll asks once it closes.
+  - **`$EDITOR` with arguments** (`code -w`) is split into words
+    (`editorCommand`); a non-zero editor exit keeps the temp file when it
+    changed and names it, instead of deleting it unread.
+  - **Lease keeper:** a renewal that cannot reach the server is retried on
+    the next beat, and only a refusal (`ErrLockNotHeld` or a conflict) is
+    reported as lost; `lost` is closed on every exit, so `watch` no longer
+    leaks a goroutine per form; save is refused while the "saving is
+    blocked" banner is up (ctrl+l retakes).
+  - **Token cache per server:** `.api_token` for the default server
+    (shared with gn-clip.sh), `.api_token-<hash>` for others,
+    `GONOTES_TOKEN_FILE` as given.
+  Tests: `tui/reliability_test.go`.
 
 - **N-081** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0103-n075-n081-n080-tui-costs-help-reliability` — No TUI screen listed every key.

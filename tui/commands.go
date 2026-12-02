@@ -664,18 +664,40 @@ func openEditorCmd(cs *catsState, currentBody, noteTitle string) tea.Cmd {
 
 	cs.working(editorActivity(noteTitle))
 
-	c := exec.Command(editor, tmp)
+	// $EDITOR may carry arguments ("code -w", "subl -n -w"): split it into a
+	// program and its words. It was run as one program name, so those
+	// failed to start at all (N-080). Quoting is not interpreted; a path
+	// with spaces belongs in a wrapper script.
+	c := editorCommand(editor, tmp)
 	return tea.ExecProcess(c, func(execErr error) tea.Msg {
-		defer os.Remove(tmp) // best-effort cleanup; the file may hold decrypted text
+		content, readErr := os.ReadFile(tmp)
 		if execErr != nil {
+			// A non-zero exit (vim's :cq, an editor that crashed after
+			// saving) used to delete the file unread. Keep it and say where,
+			// so whatever was written there can still be recovered.
+			if readErr == nil && string(content) != currentBody {
+				return editorFinishedMsg{err: serr.Wrap(execErr,
+					"the editor exited with an error; its text was not applied and is kept in "+tmp)}
+			}
+			os.Remove(tmp)
 			return editorFinishedMsg{err: serr.Wrap(execErr, "editor exited with error")}
 		}
-		content, err := os.ReadFile(tmp)
-		if err != nil {
-			return editorFinishedMsg{err: serr.Wrap(err, "failed to read editor output")}
+		os.Remove(tmp) // best-effort cleanup; the file may hold decrypted text
+		if readErr != nil {
+			return editorFinishedMsg{err: serr.Wrap(readErr, "failed to read editor output")}
 		}
 		return editorFinishedMsg{body: string(content)}
 	})
+}
+
+// editorCommand builds the editor's command line from $VISUAL/$EDITOR and the
+// file: the variable split into words, the file last.
+func editorCommand(editor, file string) *exec.Cmd {
+	fields := strings.Fields(editor)
+	if len(fields) == 0 {
+		fields = []string{"vim"}
+	}
+	return exec.Command(fields[0], append(fields[1:], file)...)
 }
 
 // editorActivity is the phrase the host shows while the editor is open. An

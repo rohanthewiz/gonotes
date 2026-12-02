@@ -524,6 +524,12 @@ func (m appModel) maybeAskToSync() tea.Cmd {
 	if _, onList := m.top().(*browseScreen); !onList {
 		return nil
 	}
+	// Not while the "/" filter prompt is taking text: the dialog's keys are
+	// letters, so the next one typed answered it (N-080). The next poll asks
+	// again once the prompt is closed.
+	if t, ok := m.top().(texter); ok && t.takingText() {
+		return nil
+	}
 	m.sess.sync.asked = true
 	return push(newSyncScreen(m.sess, syncDue))
 }

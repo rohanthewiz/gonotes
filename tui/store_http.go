@@ -2,8 +2,10 @@ package tui
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -123,7 +125,7 @@ func NewHTTPStore(baseURL string) Store {
 		// three-minute ceiling on ordinary note traffic would turn a dead server
 		// into a TUI that appears to hang.
 		hcSlow:    &http.Client{Timeout: summarizeHTTPTimeout},
-		tokenFile: tokenFilePath(),
+		tokenFile: tokenFilePath(baseURL),
 		tokens:    newLockTokens(),
 	}
 }
@@ -131,7 +133,13 @@ func NewHTTPStore(baseURL string) Store {
 // tokenFilePath resolves the JWT cache location, honoring the same override
 // gn-clip.sh does. A failure to find HOME is not fatal: an empty path simply
 // disables caching, and every launch logs in afresh.
-func tokenFilePath() string {
+//
+// The cache is per server (N-080). One file for every server meant a TUI
+// pointed at a second server sent it the first one's token. The default
+// server keeps ".api_token", the file gn-clip.sh shares; any other gets
+// ".api_token-<8 hex of the URL's sha256>". GONOTES_TOKEN_FILE, when set, is
+// used as given: whoever set it chose the file.
+func tokenFilePath(baseURL string) string {
 	if p := strings.TrimSpace(os.Getenv(envTokenFile)); p != "" {
 		return p
 	}
@@ -139,7 +147,12 @@ func tokenFilePath() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".gonotes", ".api_token")
+	name := ".api_token"
+	if u := strings.TrimRight(strings.TrimSpace(baseURL), "/"); u != "" && u != DefaultServerURL {
+		sum := sha256.Sum256([]byte(u))
+		name += "-" + hex.EncodeToString(sum[:4])
+	}
+	return filepath.Join(home, ".gonotes", name)
 }
 
 // ---- Health probe ----------------------------------------------------------
@@ -1337,7 +1350,10 @@ func (s *httpStore) SyncStatus() (*models.SyncClientStatus, error) {
 func (s *httpStore) SyncNow(compact bool) (*models.SyncClientStatus, error) {
 	var status models.SyncClientStatus
 	body := map[string]any{"compact": compact}
-	if err := s.request(http.MethodPost, "/api/v1/sync/control/sync-now", body, &status); err != nil {
+	// On the slow client: the server runs the cycle synchronously, 30s per
+	// hub request, so the shared 15s client reported "Sync failed" on a slow
+	// hub while the cycle went on and often succeeded (N-080).
+	if err := s.requestHC(s.hcSlow, http.MethodPost, "/api/v1/sync/control/sync-now", body, &status, nil); err != nil {
 		// The status is worth reporting even on failure — "sync failed, 12
 		// changes still pending" says more than "sync failed" — but a failed
 		// call may not have decoded one, so the error travels with whatever

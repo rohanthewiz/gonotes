@@ -742,6 +742,12 @@ func (s *formScreen) save() tea.Cmd {
 	if title == "" {
 		return status("Title is required")
 	}
+	// The banner says saving is blocked, and now it is (N-080): the save
+	// would be refused by the lock anyway, after a round trip, with a less
+	// useful message. ctrl+l retakes the lock, and the save then goes ahead.
+	if s.lockLost {
+		return status("Lock lost — ctrl+l to retake it, then save; your text is kept")
+	}
 
 	// What the Categories field means for this save depends on whether it was
 	// ever filled from storage (see catsPrefillState). While the answer is
