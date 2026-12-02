@@ -7,8 +7,10 @@ import (
 	"gonotes/tui"
 	"gonotes/web"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/rohanthewiz/logger"
@@ -346,7 +348,9 @@ func runTui(dir string, force storeForce) error {
 	// DeclineExitSync — so this covers the exits that never reached that dialog
 	// (ctrl+c, a program that failed to start) without overruling the ones that
 	// did.
-	syncBeforeExit(syncClient)
+	abortCtx, stopAbortWatch := secondInterrupt()
+	defer stopAbortWatch()
+	syncBeforeExit(abortCtx, syncClient)
 
 	return runErr
 }
@@ -572,6 +576,17 @@ func serve(dir, port string) error {
 	// race the deferred CloseDB above for the databases the exit sync needs.
 	runErr := web.Run(srv)
 
+	// From here a second interrupt means "stop waiting": it ends the request
+	// drain and the exit sync, so a hub that is not answering cannot hold a
+	// shutdown for the full timeouts (N-069). Registered only now, after
+	// rweb's handler took the first signal.
+	abortCtx, stopAbortWatch := secondInterrupt()
+	defer stopAbortWatch()
+
+	// Let requests already being served finish (bounded) before anything
+	// they might touch is stopped: they ran on into the exit sync and CloseDB.
+	web.Drain(drainTimeout, abortCtx.Done())
+
 	stopHubCompaction()
 	stopBackups()
 
@@ -579,9 +594,36 @@ func serve(dir, port string) error {
 	// this is the only unattended cycle prompt mode leaves it: without it,
 	// stopping a spoke that has been in prompt mode all afternoon carries the
 	// afternoon's changes into the next launch instead of to the hub.
-	syncBeforeExit(client)
+	syncBeforeExit(abortCtx, client)
 
 	return runErr
+}
+
+// drainTimeout bounds how long shutdown waits for requests in flight. A
+// "Sync now" from the UI is the longest ordinary one; a summarize can run
+// for minutes and is not worth holding shutdown for.
+const drainTimeout = 15 * time.Second
+
+// secondInterrupt returns a context that is cancelled when SIGINT or SIGTERM
+// arrives from now on, and a function that stops watching. rweb keeps its own
+// registration for the first signal, which nothing reads after Run returns,
+// so without this a second Ctrl+C during the exit sync did nothing at all.
+func secondInterrupt() (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-sigs:
+			logger.Warn("Interrupted again: not waiting for requests or the final sync")
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		signal.Stop(sigs)
+		cancel()
+	}
 }
 
 // hubCompactIntervalEnv opts a hub into periodic change-log compaction, as a
@@ -649,18 +691,25 @@ func startHubCompaction(client *models.SyncClient) (stop func()) {
 // Every exit path that gets here still has its databases open — that is the
 // whole reason it is a plain call at the end of a function rather than a
 // signal handler.
-func syncBeforeExit(client *models.SyncClient) {
+//
+// The client is stopped first: that cancels any cycle the loop or a "Sync
+// now" is running and waits for the loop to return, so the exit cycle is
+// the last one and nothing of the client's runs on into CloseDB (N-069).
+// SyncOnExit then waits for the cycle lock rather than skipping when it is
+// held. ctx is cancelled by a second interrupt, which ends that wait and the
+// cycle.
+func syncBeforeExit(ctx context.Context, client *models.SyncClient) {
 	if client == nil {
 		return
 	}
 
-	ran, err := client.SyncOnExit(context.Background())
+	client.Stop()
+	ran, err := client.SyncOnExit(ctx)
 	if err != nil {
 		logger.LogErr(err, "final sync before exit did not complete")
 	} else if ran {
 		logger.Info("Final sync complete")
 	}
-	client.Stop()
 }
 
 // initSyncClient loads sync configuration from environment variables and

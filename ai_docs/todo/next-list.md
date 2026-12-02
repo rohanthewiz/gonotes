@@ -61,16 +61,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   restart, which discards the form. Refresh the token while active, and on
   a 401 during an edit ask for the password in place.
 
-- **N-069** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  Shutdown does not wait for work in flight. rweb closes the listener and
-  returns, open connections keep being served through the exit sync, and
-  `CloseDB` then sets the engines to nil under them. `SyncOnExit` and
-  `SyncNow` return success when another cycle holds the lock (`TryLock`
-  fails, `runSyncCycle` returns nil), so "Final sync complete" can be logged
-  over a cycle that is still running when the databases close. Add a
-  stopping flag plus WaitGroup middleware, have `SyncOnExit` wait on the
-  cycle lock (bounded), and let a second signal abort the exit sync.
-
 - **N-070** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   Server hardening for a hub reachable from a phone. Login has no attempt
   limit (and unknown usernames answer faster than known ones);
@@ -311,6 +301,26 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-069** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` — Shutdown did not wait for work in
+  flight. Done:
+  - **Requests.** `web.DrainMiddleware` counts requests in flight;
+    `web.Drain` (called once `web.Run` returns) refuses new ones with a
+    503 (keep-alive connections; rweb has already closed the listener) and
+    waits up to 15s for the rest.
+  - **Sync.** A cycle that finds the lock held returns `ErrSyncInProgress`
+    instead of nil, so `SyncNow` no longer reports success over another
+    cycle. `SyncNow` runs under the client's context; `Stop` cancels it and
+    waits for the loop to return, and now runs before the exit sync.
+    `SyncOnExit` waits for the cycle lock within its 20s budget instead of
+    skipping.
+  - **Second interrupt.** `secondInterrupt` (main.go) cancels the drain
+    and the exit sync, in the server and in the local TUI.
+  Tests: `models/sync_shutdown_test.go`, `web/drain_test.go`. Runtime
+  check against a slow fake hub: one interrupt during a "Sync now" waits
+  for it, then runs the exit sync (7s); a second interrupt cuts both
+  short (2s).
 
 - **N-066** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` — No write was atomic across its

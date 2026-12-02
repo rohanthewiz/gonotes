@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,6 +65,14 @@ type SyncClient struct {
 	cancelFunc context.CancelFunc
 	inProgress atomic.Bool // True while a sync cycle is running
 
+	// runCtx is the client's lifetime: Start creates it and Stop cancels it.
+	// The background loop and SyncNow both run their cycles under it, so
+	// Stop aborts a cycle in flight instead of leaving it to run on into
+	// the databases closing (N-069). loopDone is closed when the loop
+	// goroutine returns, which is what Stop waits for.
+	runCtx   context.Context
+	loopDone chan struct{}
+
 	// mode is the runtime copy of SyncConfig.Mode, held separately so the UI
 	// can flip between prompt and auto without a restart. atomic.Value rather
 	// than a stateMu field because the loop reads it on every tick.
@@ -108,6 +117,16 @@ type SyncClient struct {
 // maxBackoff caps the exponential backoff to prevent excessively long waits
 // between retries when the hub is down for an extended period.
 const maxBackoff = 5 * time.Minute
+
+// ErrSyncInProgress is what a cycle reports when another holds the cycle
+// lock. It used to be a silent success (nil), so SyncNow and SyncOnExit said
+// "synced" over a cycle that was still running (N-069).
+var ErrSyncInProgress = errors.New("sync already in progress")
+
+// stopLoopWait bounds how long Stop waits for the background loop to notice
+// its context is cancelled. Its cycle's requests carry that context, so this
+// is normally milliseconds; the bound only matters if something ignores it.
+const stopLoopWait = 10 * time.Second
 
 // exitSyncTimeout bounds the final cycle at shutdown. Long enough for a real
 // push over a slow link, short enough that quitting an app never feels hung
@@ -289,8 +308,13 @@ func ResetSyncClientForTest() {
 func (sc *SyncClient) Start(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	sc.cancelFunc = cancel
+	sc.runCtx = ctx
+	sc.loopDone = make(chan struct{})
 
-	go sc.syncLoop(ctx)
+	go func() {
+		defer close(sc.loopDone)
+		sc.syncLoop(ctx)
+	}()
 	logger.Info("Sync client started",
 		"hub_url", sc.config.HubURL,
 		"peer_id", sc.peerID,
@@ -300,10 +324,21 @@ func (sc *SyncClient) Start(ctx context.Context) {
 	)
 }
 
-// Stop gracefully shuts down the sync client.
+// Stop shuts down the sync client: it cancels the client's context, which
+// aborts any cycle the loop or SyncNow is running, and waits (up to
+// stopLoopWait) for the loop goroutine to return. After it returns no cycle
+// of the client's own is left touching the databases, so CloseDB can follow.
+// SyncOnExit still works after Stop: it runs under its own context.
 func (sc *SyncClient) Stop() {
 	if sc.cancelFunc != nil {
 		sc.cancelFunc()
+	}
+	if sc.loopDone != nil {
+		select {
+		case <-sc.loopDone:
+		case <-time.After(stopLoopWait):
+			logger.Warn("The sync loop did not stop in time; shutting down anyway")
+		}
 	}
 	logger.Info("Sync client stopped")
 }
@@ -316,11 +351,16 @@ func (sc *SyncClient) SyncNow() error {
 		return serr.New("sync is disabled")
 	}
 	if sc.inProgress.Load() {
-		return serr.New("sync already in progress")
+		return ErrSyncInProgress
 	}
 
-	// Run synchronously so the caller knows when it completes
-	return sc.runSyncCycle(context.Background())
+	// Run synchronously so the caller knows when it completes, under the
+	// client's lifetime so that Stop can cut it short at shutdown.
+	ctx := sc.runCtx
+	if ctx == nil {
+		ctx = context.Background() // a client that was never started (tests)
+	}
+	return sc.runSyncCycle(ctx)
 }
 
 // ============================================================================
@@ -503,14 +543,46 @@ func (sc *SyncClient) SyncOnExit(ctx context.Context) (ran bool, err error) {
 		return false, nil
 	}
 
+	// Already told to stop waiting (a second interrupt): starting a cycle
+	// only to have its first request cancelled says nothing useful.
+	if err := ctx.Err(); err != nil {
+		return false, serr.Wrap(err, "exit sync skipped: shutdown was interrupted")
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, exitSyncTimeout)
 	defer cancel()
 
+	// Wait for a cycle already running (a "Sync now" from a request, or the
+	// loop's) rather than skipping: skipping reported success over a cycle
+	// that went on running while the databases closed (N-069). The wait
+	// shares the exit sync's time budget, and a second interrupt, which the
+	// caller turns into ctx being cancelled, ends it.
+	if !sc.lockCycle(ctx) {
+		return false, serr.New("a sync cycle was still running when the exit sync stopped waiting for it")
+	}
+	defer sc.syncMu.Unlock()
+
 	logger.Info("Running final sync before exit", "pending_changes", pending)
-	if err := sc.runSyncCycle(ctx); err != nil {
+	if err := sc.runSyncCycleLocked(ctx); err != nil {
 		return true, serr.Wrap(err, "exit sync failed")
 	}
 	return true, nil
+}
+
+// lockCycle takes the cycle lock, waiting for a running cycle to finish, and
+// reports false if ctx ends first. sync.Mutex has no timed Lock, so it polls
+// TryLock; the wait is short and rare (only at exit), so the poll costs
+// nothing that matters.
+func (sc *SyncClient) lockCycle(ctx context.Context) bool {
+	const poll = 50 * time.Millisecond
+	for !sc.syncMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(poll):
+		}
+	}
+	return true
 }
 
 // SetEnabled toggles sync on/off at runtime (for the UI checkbox).
@@ -638,7 +710,7 @@ func (sc *SyncClient) syncLoop(ctx context.Context) {
 	// the one thing the mode exists to prevent: a push nobody asked for, at
 	// the moment of launch.
 	if sc.enabled.Load() && sc.Mode() == SyncModeAuto {
-		if err := sc.runSyncCycle(ctx); err != nil {
+		if err := sc.runSyncCycle(ctx); err != nil && !errors.Is(err, ErrSyncInProgress) {
 			logger.LogErr(err, "initial sync cycle failed")
 		}
 	}
@@ -672,7 +744,8 @@ func (sc *SyncClient) syncLoop(ctx context.Context) {
 				}
 			}
 
-			if err := sc.runSyncCycle(ctx); err != nil {
+			// A cycle already running (a "Sync now") is not a failure.
+			if err := sc.runSyncCycle(ctx); err != nil && !errors.Is(err, ErrSyncInProgress) {
 				logger.LogErr(err, "sync cycle failed",
 					"consecutive_failures", sc.failureCount(),
 				)
@@ -700,10 +773,14 @@ func (sc *SyncClient) tickInterval() time.Duration {
 // Protected by syncMu to prevent the timer and SyncNow from racing.
 func (sc *SyncClient) runSyncCycle(ctx context.Context) error {
 	if !sc.syncMu.TryLock() {
-		return nil // Another cycle is running; skip this one
+		return ErrSyncInProgress // another cycle is running; this one is not run
 	}
 	defer sc.syncMu.Unlock()
+	return sc.runSyncCycleLocked(ctx)
+}
 
+// runSyncCycleLocked is the cycle itself; the caller holds syncMu.
+func (sc *SyncClient) runSyncCycleLocked(ctx context.Context) error {
 	sc.inProgress.Store(true)
 	defer sc.inProgress.Store(false)
 
