@@ -36,7 +36,7 @@ with every item's premise re-checked against the code at `e0c2a39`.
 - Open, Validate and Roadmap stay in ID order. Edit an item's text in place
   when its premise changes; keep its ID and `raised`.
 
-**Next ID:** N-091
+**Next ID:** N-092
 
 ## Open
 
@@ -91,22 +91,15 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   a note id present in both databases. Also cuts fsyncs per pulled page by
   about two orders of magnitude (each statement fsyncs under SyncAlways).
 
-- **N-067** · raised `2026-1118-1516-reliability-perf-usability-review` · value high
-  The web form drops unsaved edits without asking: clicking any list row,
-  Escape in any input (including Escape to dismiss the Link to Note popup),
-  `n` or `e` when focus is outside an input, a clipboard summary finishing
-  while another note is open, and closing or reloading the tab. There is no
-  dirty tracking, no draft and no `beforeunload`. Add a dirty flag and one
-  `confirmDiscard()` on every exit, a `beforeunload` guard, and a
-  localStorage draft keyed by note GUID. Summarize-body replaces the text
-  with no undo; keep the pre-summary body for one.
-
 - **N-068** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   A session that expires mid-edit loses the edit. Web: any 401, including
   one from the 30s lease heartbeat or lock poll, clears the token and
   navigates to `/login`; the 7-day token is never refreshed although
   `/auth/refresh` exists; `checkAuth` also clears the token on a 5xx or a
-  network error. TUI over HTTP: a resumed session has no password to
+  network error. Since N-067 the redirect is no longer silent: a dirty form
+  raises the browser's leave-page prompt, and a non-private note's edit is
+  kept as a local draft and offered after signing back in; a private note's
+  edit is still lost on Leave. TUI over HTTP: a resumed session has no password to
   re-login with, so after expiry every call fails and the advice is to
   restart, which discards the form. Refresh the token while active, and on
   a 401 during an edit ask for the password in place.
@@ -305,6 +298,16 @@ here from Open by hand, keeping their ID and `raised`.
   unit tests, the HTTP store against a live spoke, and headless Chrome over
   CDP in the dark theme only.
 
+- **N-091** · raised `2026-1201-2328-n067-unsaved-edit-guard` · value medium
+  Hand check of N-067's unsaved-edit guard in real browsers (Chrome, Safari,
+  Firefox): the "leave site?" prompt on close and reload with a dirty form
+  (browsers differ on when they show it), the draft offered back after a
+  reload and after a killed tab (offered once the 90s live stamp lapses),
+  Monaco on and off, Summarize then Undo summary with the real `claude` CLI,
+  and two tabs open at once (a draft open in the other tab is not offered).
+  Verified so far only in headless Chrome over CDP, with the summarizer and
+  clipboard stubbed in the page.
+
 ## Roadmap
 
 Wanted, but deliberately not next. Parked, not declined. Seeded empty: no
@@ -353,6 +356,24 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-067** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-01, `2026-1201-2328-n067-unsaved-edit-guard` — The web form dropped unsaved edits without asking
+  (list rows, Escape in any input, `n`/`e`, a clipboard summary landing, tab
+  close or reload). Done, in `web/static/js/app.js`:
+  - **Dirty check** compares the form (fields, tags, category cards via
+    `_snapshotCategoryEntries`) to its baseline instead of an event flag.
+  - **`confirmDiscard()`** on every in-app exit (`selectNote`, `newNote`,
+    `editNote`, `cancelEdit`, logout, the clipboard summary);
+    **`beforeunload`** asks on close and reload.
+  - **Draft** in localStorage at `gonotes-draft:<user>:<note GUID>`, every 2s
+    and on pagehide; offered when the note is next edited or at load (with
+    a live stamp so another open tab's draft is skipped). Never for private
+    notes.
+  - **Undo summary** button restores the pre-summary body (one level).
+  - Also: Escape cancels only from the form's own fields; `e` on the note
+    being edited no longer refills it; a late body summary is dropped.
+  Checked in headless Chrome over CDP (50 checks); real browsers: N-091.
 
 - **N-088** · raised `2026-1201-1908-n059-sync-retry-resend` · closed
   2026-12-01, `2026-1201-1941-n088-sync-attention-review` — Items sync parked
