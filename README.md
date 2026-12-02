@@ -142,6 +142,44 @@ GoNotes supports syncing notes and categories between machines using a **hub-spo
    # {"success":true,"data":{"status":"ok"}}
    ```
 
+### Reaching a hub from outside your network
+
+GoNotes speaks plain HTTP unless told otherwise. Before a phone or laptop
+reaches the hub over the internet, give it TLS one of two ways:
+
+- **Directly:** set `GONOTES_TLS_CERT` and `GONOTES_TLS_KEY` to a certificate
+  and key (PEM files, e.g. from Let's Encrypt) and the server serves HTTPS on
+  its usual port. Spokes then use `https://…` as `GONOTES_SYNC_HUB_URL`, and
+  the TUI on the same machine needs `GONOTES_URL=https://<host>:8444` (it
+  probes plain HTTP by default). A self-signed certificate will not be
+  trusted by spokes or the TUI.
+- **Behind a reverse proxy** that terminates TLS, such as Caddy:
+  ```
+  notes.example.com {
+      reverse_proxy localhost:8444
+  }
+  ```
+  Set `GONOTES_TRUST_PROXY=true` on the hub so that per-client limits use
+  the address the proxy reports (`X-Forwarded-For`). Leave it unset without
+  a proxy: anyone can send that header, and the limits would key on
+  whatever the client chose.
+
+Also on by default:
+
+- **Sign-in throttling.** Failed logins are limited per client address
+  (20 per 15 minutes) and per address and username (5 per 15 minutes);
+  past that, `/api/v1/auth/login` answers `429` with `Retry-After`. A
+  correct password is never slowed, and one client failing cannot lock the
+  account's owner out from elsewhere.
+- **A request body cap** of 32 MB (`GONOTES_MAX_BODY_MB`), applied before
+  authentication. A spoke whose push is refused as too large sends smaller
+  batches.
+- **A generated signing key.** Without `GONOTES_JWT_SECRET` the server
+  generates a random key on first start and keeps it in `data/jwt_secret`
+  (mode 0600), logging a warning. Set the variable to choose it yourself.
+- **Ownership on push.** On a hub with several accounts, a push that
+  updates or deletes another account's note or category is refused.
+
 ### Adding Spoke Users
 
 New users can only register with an **invite token** created by the admin. There are two ways to set up a spoke:
@@ -356,7 +394,10 @@ The spoke exposes six endpoints for UI integration (all require authentication):
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `GONOTES_JWT_SECRET` | Yes | — | JWT signing secret (min 32 chars) |
+| `GONOTES_JWT_SECRET` | No | generated | JWT signing secret (min 32 chars). Unset: a random key is generated and kept in `data/jwt_secret` |
+| `GONOTES_TLS_CERT` / `GONOTES_TLS_KEY` | No | — | Both set: serve HTTPS with this certificate and key. See [Reaching a hub from outside your network](#reaching-a-hub-from-outside-your-network) |
+| `GONOTES_TRUST_PROXY` | No | `false` | Behind a reverse proxy: take the client address from `X-Forwarded-For` / `X-Real-IP` for per-client limits |
+| `GONOTES_MAX_BODY_MB` | No | `32` | Largest request body accepted, in megabytes |
 | `GONOTES_SYNC_ENABLED` | No | `false` | Enable the sync client on this instance |
 | `GONOTES_SYNC_HUB_URL` | When sync enabled | — | Base URL of the hub instance |
 | `GONOTES_SYNC_USERNAME` | When sync enabled | — | Username for hub authentication |

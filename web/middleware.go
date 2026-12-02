@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"gonotes/models"
+	"gonotes/web/api"
 
 	"github.com/rohanthewiz/logger"
 	"github.com/rohanthewiz/rweb"
@@ -181,7 +182,9 @@ func SecurityHeadersMiddleware(c rweb.Context) error {
 	return c.Next()
 }
 
-// RateLimitMiddleware implements basic rate limiting
+// RateLimitMiddleware implements basic rate limiting. Not installed today:
+// the one endpoint that needs a limit, login, has its own on failed attempts
+// (api/login_limit.go), which never slows a correct password.
 func RateLimitMiddleware(requestsPerMinute int) rweb.Handler {
 	// Simple in-memory rate limiter (production should use Redis or similar)
 	type visitor struct {
@@ -193,14 +196,11 @@ func RateLimitMiddleware(requestsPerMinute int) rweb.Handler {
 	visitors := make(map[string]*visitor)
 
 	return func(c rweb.Context) error {
-		ip := c.Request().Header("X-Forwarded-For")
-		if ip == "" {
-			ip = c.Request().Header("X-Real-IP")
-		}
-		if ip == "" {
-			// Fallback to remote address from connection
-			ip = "unknown"
-		}
+		// The connection's address, not a header the client chooses: keyed
+		// on X-Forwarded-For, every request could claim a fresh address and
+		// never be limited (N-070). Behind a reverse proxy, set
+		// GONOTES_TRUST_PROXY=true and the proxy's header is used instead.
+		ip := api.ClientAddr(c)
 
 		mu.Lock()
 

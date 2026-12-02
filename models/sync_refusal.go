@@ -114,7 +114,11 @@ func ApplyPushedChanges(peerID, userGUID string, changes []SyncChange, holdAfter
 			continue
 		}
 
-		if err := ApplyIncomingSyncChange(change); err != nil {
+		err := pushOwnershipError(userGUID, change)
+		if err == nil {
+			err = ApplyIncomingSyncChange(change)
+		}
+		if err != nil {
 			rej := SyncPushRejection{
 				GUID:   change.GUID,
 				Reason: err.Error(),
@@ -138,6 +142,47 @@ func ApplyPushedChanges(peerID, userGUID string, changes []SyncChange, holdAfter
 		MarkChangeGUIDSyncedToPeer(change.GUID, peerID)
 	}
 	return resp
+}
+
+// pushOwnershipError refuses a pushed change to an item another account owns.
+//
+// Stamping change.User (above) stopped a spoke from creating items as
+// someone else, but updates and deletes are applied by GUID, and the apply
+// path never asked whose item the GUID named: on a hub with several accounts,
+// one user who learned another's note GUID could rewrite or delete it
+// (N-070). The refusal is permanent; no resend can make the item theirs.
+// Items with no owner recorded (legacy rows) and a hub with no user scope
+// (userGUID "") are not checked.
+func pushOwnershipError(userGUID string, change SyncChange) error {
+	if userGUID == "" {
+		return nil
+	}
+	owner, err := entityOwner(change.EntityType, change.EntityGUID)
+	if err != nil {
+		return err // a lookup failure is transient, like any storage error
+	}
+	if owner != "" && owner != userGUID {
+		return permanentApplyErr(serr.New("this item belongs to another account"))
+	}
+	return nil
+}
+
+// entityOwner returns the created_by of a note (either database, deleted
+// included) or category by GUID, or "" when there is no such item or it has
+// no owner.
+func entityOwner(entityType, guid string) (string, error) {
+	switch entityType {
+	case "note":
+		for _, en := range []*dbEngine{pubDB, privDB} {
+			owner, err := ownerFromRowOrChanges(en, `SELECT created_by FROM notes WHERE guid = ?`, "", guid)
+			if err != nil || owner != "" {
+				return owner, err
+			}
+		}
+	case "category":
+		return ownerFromRowOrChanges(pubDB, `SELECT created_by FROM categories WHERE guid = ?`, "", guid)
+	}
+	return "", nil
 }
 
 // boolStr renders a bool for a log field (serr fields are strings).

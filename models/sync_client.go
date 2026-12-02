@@ -1575,6 +1575,7 @@ func (sc *SyncClient) pushChanges(ctx context.Context) error {
 	// is unlikely to fare better than one a cycle later.
 	out := pushOutcome{open: sc.openPushIssues()}
 	previousFirst := ""
+	batchSize := pushBatchSize // halved for this push when the hub says a batch is too large
 	for batch := 0; batch < maxPushBatches; batch++ {
 		if err := ctx.Err(); err != nil {
 			return serr.Wrap(err, "push stopped before the backlog was sent", "pushed", strconv.Itoa(out.pushed))
@@ -1583,7 +1584,7 @@ func (sc *SyncClient) pushChanges(ctx context.Context) error {
 		// Use the same unified change stream that the hub uses for pulls,
 		// but from our local perspective: changes not yet sent to the hub.
 		// Empty userGUID: spoke is single-user, no per-user filtering needed locally
-		response, err := GetUnifiedChangesForPeer(sc.peerID, "", pushBatchSize)
+		response, err := GetUnifiedChangesForPeer(sc.peerID, "", batchSize)
 		if err != nil {
 			return serr.Wrap(err, "failed to get local changes for push")
 		}
@@ -1598,6 +1599,21 @@ func (sc *SyncClient) pushChanges(ctx context.Context) error {
 		}
 
 		if err := sc.pushBatch(ctx, response.Changes, &out); err != nil {
+			// Too large for the hub's body cap: halve the batch and read
+			// the same changes again (nothing in this batch was marked).
+			// Batch boundaries are already where a push may stop, so a
+			// smaller batch changes nothing about ordering or hold-back.
+			if errors.Is(err, errPushTooLarge) && batchSize > 1 {
+				batchSize /= 2
+				previousFirst = "" // the same first change is expected again
+				logger.Info("The hub refused a push as too large; sending smaller batches",
+					"batch_size", batchSize)
+				continue
+			}
+			if errors.Is(err, errPushTooLarge) {
+				return serr.New("a single change is larger than the hub accepts; raise GONOTES_MAX_BODY_MB on the hub",
+					"change_guid", response.Changes[0].GUID)
+			}
 			return err
 		}
 		if out.held > 0 || !response.HasMore {
@@ -1675,6 +1691,11 @@ func (sc *SyncClient) pushBatch(ctx context.Context, changes []SyncChange, out *
 	return nil
 }
 
+// errPushTooLarge is a push the hub refused for its size (413: the hub caps
+// request bodies; see web.ServerOptions). pushChanges answers it with
+// smaller batches.
+var errPushTooLarge = errors.New("the hub refused the push as too large")
+
 // postPush sends changes to the hub and returns its verdict on each.
 //
 // It always asks for hold_after_refusal: this client retries what the hub
@@ -1696,6 +1717,9 @@ func (sc *SyncClient) postPush(ctx context.Context, changes []SyncChange) (*Sync
 		return nil, serr.Wrap(err, "push request failed")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		return nil, errPushTooLarge
+	}
 
 	var apiResp struct {
 		Success bool             `json:"success"`

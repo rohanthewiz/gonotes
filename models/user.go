@@ -1,8 +1,10 @@
 package models
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -96,6 +98,19 @@ func HashPassword(password string) (string, error) {
 	}
 	return string(hash), nil
 }
+
+// absentUserHash is a bcrypt hash of a random password at the real cost,
+// computed once, for AuthenticateUser to compare against when no account
+// has the name it was given.
+var absentUserHash = sync.OnceValue(func() string {
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	hash, err := bcrypt.GenerateFromPassword(buf, bcryptCost)
+	if err != nil {
+		return ""
+	}
+	return string(hash)
+})
 
 // CheckPassword verifies a plaintext password against its hash.
 func CheckPassword(password, hash string) bool {
@@ -252,13 +267,19 @@ func AuthenticateUser(input UserLoginInput) (*User, error) {
 		return nil, err
 	}
 	if user == nil {
+		// Spend the same bcrypt comparison a real account costs, so an
+		// unknown name is not answered measurably faster than a known one
+		// with the wrong password (N-070): the timing said which names exist.
+		CheckPassword(input.Password, absentUserHash())
 		return nil, nil // User not found
+	}
+	// Password before the disabled check: "account is disabled" confirms
+	// the account exists, so only someone who knew its password hears it.
+	if !CheckPassword(input.Password, user.PasswordHash) {
+		return nil, nil // Invalid password
 	}
 	if !user.IsActive {
 		return nil, serr.New("account is disabled")
-	}
-	if !CheckPassword(input.Password, user.PasswordHash) {
-		return nil, nil // Invalid password
 	}
 	if err := UpdateLastLogin(user.ID); err != nil {
 		// Log but don't fail authentication.

@@ -61,16 +61,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   restart, which discards the form. Refresh the token while active, and on
   a 401 during an edit ask for the password in place.
 
-- **N-070** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  Server hardening for a hub reachable from a phone. Login has no attempt
-  limit (and unknown usernames answer faster than known ones);
-  `RateLimitMiddleware` exists but is unused and keys on a client-supplied
-  header. The request body cap is rweb's 100 MB default, before auth. A
-  missing `GONOTES_JWT_SECRET` falls back to a constant in the source with
-  no warning. `/sync/push` applies updates and deletes by GUID with no owner
-  check (multi-user hubs only). The server speaks plain HTTP with no TLS
-  option and no documented proxy. Each is small; do them together.
-
 - **N-071** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   Static assets are versioned by hand and it has drifted: `image_embed.js`
   changed in `66c3670` and is still `?v=2`, `auth.js` and `setup.js` have no
@@ -301,6 +291,34 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-070** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0014-n070-n086-n071-n072-server-hardening-assets` — Server hardening for a hub
+  reachable from a phone. Done, each with a test:
+  - **Login throttle** (`web/api/login_limit.go`): failures only, per
+    client address (20/15 min) and per address+username (5/15 min), 429
+    with Retry-After; a success clears that name. **Timing**: an unknown
+    name now costs a bcrypt comparison (`absentUserHash`), and "account is
+    disabled" is reported only after the password checks out.
+  - **Client address** (`api.ClientAddr`): the connection's, or the
+    proxy's header with `GONOTES_TRUST_PROXY=true`.
+    `RateLimitMiddleware` uses it (still not installed; login has its own).
+  - **Body cap** 32 MB (`GONOTES_MAX_BODY_MB`, `web.ServerOptions`); a
+    spoke whose push gets 413 halves its batch, and a single change over
+    the cap names the setting.
+  - **JWT secret**: unset now means a random key generated once into
+    `data/jwt_secret` (0600, `O_EXCL`), with a warning, instead of a
+    constant in the source. Sessions signed with the constant end once.
+  - **`/sync/push` owner check** (`pushOwnershipError`): a change to an
+    item another account owns is refused permanently.
+  - **TLS**: `GONOTES_TLS_CERT` + `GONOTES_TLS_KEY` serve HTTPS; the README
+    gains "Reaching a hub from outside your network" (Caddy example, proxy
+    setting, TUI's `GONOTES_URL`).
+  Tests: `web/api/login_limit_test.go`, `web/api/login_throttle_test.go`,
+  `models/n070_test.go`, `web/server_options_test.go`, two push tests in
+  `models/sync_client_push_test.go`. Runtime: HTTPS with a scratch
+  certificate answers, plain HTTP does not, a 2 MB body under a 1 MB cap
+  gets 413, the key file is 0600.
 
 - **N-069** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` — Shutdown did not wait for work in

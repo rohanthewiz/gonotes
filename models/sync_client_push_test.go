@@ -35,6 +35,8 @@ type scriptedPushHub struct {
 	holdFlags   []bool // hold_after_refusal of each push
 	expireFirst bool   // answer the first push 401, as an expired token would get
 	logins      int
+	maxBatch    int // > 0: a push of more changes is answered 413, as a body cap would; < 0: every push is
+	tooLarge    int // pushes answered 413
 }
 
 func (h *scriptedPushHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +61,11 @@ func (h *scriptedPushHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var req SyncPushRequest
 		_ = json.Unmarshal(raw, &req)
+		if (h.maxBatch > 0 && len(req.Changes) > h.maxBatch) || h.maxBatch < 0 {
+			h.tooLarge++
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
 		if len(req.Changes) == 0 {
 			h.emptyBodies++
 		}
@@ -379,5 +386,62 @@ func TestPushRetriedAfterReLoginStillCarriesTheChanges(t *testing.T) {
 	}
 	if len(hub.batches) != 1 || len(hub.batches[0]) != 3 {
 		t.Fatalf("hub received batches %v, want one batch of 3", len(hub.batches))
+	}
+}
+
+// N-070: a hub that caps request bodies answers an oversized push 413; the
+// spoke halves its batch until pushes fit, and every change still goes out
+// once, in order.
+func TestPushHalvesItsBatchWhenTheHubSaysTooLarge(t *testing.T) {
+	hub := &scriptedPushHub{maxBatch: 30}
+	sc := pushTestClient(t, hub, 77)
+
+	if err := sc.pushChanges(t.Context()); err != nil {
+		t.Fatalf("pushChanges: %v", err)
+	}
+	if hub.tooLarge == 0 {
+		t.Fatal("test setup: the hub never refused a batch")
+	}
+	seen := map[string]bool{}
+	var order []string
+	for _, b := range hub.batches {
+		if len(b) > hub.maxBatch {
+			t.Errorf("a batch of %d reached the hub", len(b))
+		}
+		for _, c := range b {
+			if seen[c.GUID] {
+				t.Errorf("change %s sent twice", c.GUID)
+			}
+			seen[c.GUID] = true
+			order = append(order, c.EntityGUID)
+		}
+	}
+	if len(seen) != 77 {
+		t.Errorf("%d changes reached the hub, want 77", len(seen))
+	}
+	for i := 1; i < len(order); i++ {
+		if order[i] < order[i-1] {
+			t.Errorf("changes out of order at %d: %s after %s", i, order[i], order[i-1])
+			break
+		}
+	}
+	if n, _ := CountUnsentChangesForPeer(sc.peerID, ""); n != 0 {
+		t.Errorf("%d changes left pending", n)
+	}
+
+}
+
+// A single change bigger than the hub's cap ends the push with an error that
+// names the setting to raise, and leaves the change pending.
+func TestPushOfOneChangeTooLargeForTheHubSaysWhatToRaise(t *testing.T) {
+	hub := &scriptedPushHub{maxBatch: -1} // every push is too large
+	sc := pushTestClient(t, hub, 3)
+
+	err := sc.pushChanges(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "GONOTES_MAX_BODY_MB") {
+		t.Fatalf("pushChanges = %v, want an error naming GONOTES_MAX_BODY_MB", err)
+	}
+	if n, _ := CountUnsentChangesForPeer(sc.peerID, ""); n != 3 {
+		t.Errorf("%d changes pending, want all 3", n)
 	}
 }

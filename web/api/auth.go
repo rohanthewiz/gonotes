@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 
 	"gonotes/models"
@@ -176,11 +177,22 @@ func Login(ctx rweb.Context) error {
 		return writeError(ctx, http.StatusBadRequest, "password is required")
 	}
 
+	// Failed attempts are throttled per client and per client+name (see
+	// login_limit.go), checked before the password is: a blocked client
+	// learns nothing more, and costs no bcrypt comparison.
+	addr := ClientAddr(ctx)
+	if blocked, wait := loginLimits.blocked(addr, input.Username); blocked {
+		ctx.Response().SetHeader("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		logger.Warn("Login refused: too many failed attempts", "client", addr, "username", input.Username)
+		return writeError(ctx, http.StatusTooManyRequests, "too many failed sign-in attempts; try again later")
+	}
+
 	// Authenticate user
 	user, err := models.AuthenticateUser(input)
 	if err != nil {
 		errMsg := err.Error()
-		// Check for disabled account
+		// A disabled account is reported only to someone who knew its
+		// password (AuthenticateUser checks that first).
 		if strings.Contains(errMsg, "disabled") {
 			return writeError(ctx, http.StatusForbidden, "account is disabled")
 		}
@@ -190,8 +202,10 @@ func Login(ctx rweb.Context) error {
 
 	if user == nil {
 		// Invalid credentials - don't reveal whether username exists
+		loginLimits.fail(addr, input.Username)
 		return writeError(ctx, http.StatusUnauthorized, "invalid credentials")
 	}
+	loginLimits.succeed(addr, input.Username)
 
 	// Generate JWT token
 	token, err := models.GenerateToken(user)
