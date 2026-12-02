@@ -169,6 +169,10 @@ func openDatabases(pubPath, privPath string) error {
 	// public database gets the shared/system tables, and only the private one
 	// gets saved_queries (query text is content — see createPrivateOnlySchema). The private database
 	// offsets its id sequences so note ids are globally unique.
+	//
+	// Whether each database is about to gain note_fragments.is_flagged has
+	// to be read here, before the schema step adds it (sync_flag_backfill.go).
+	pubFlagBackfill, privFlagBackfill := pubDB.flagBackfillDue(), privDB.flagBackfillDue()
 	if err = pubDB.createNoteSchema(0); err != nil {
 		return serr.Wrap(err, "failed to create public note schema")
 	}
@@ -199,6 +203,23 @@ func openDatabases(pubPath, privPath string) error {
 	// in this unencrypted database; reduce those rows (sync_conflict.go).
 	if _, err := scrubSyncConflictLog(); err != nil {
 		logger.LogErr(err, "failed to remove note content from the sync conflict log")
+	}
+	// Notes flagged before the flag synced say so once, so other devices
+	// learn of them (N-084). After the move repair above, so a note it
+	// settled is read from the one database it now lives in. Logged, not
+	// fatal: a missed backfill leaves those flags device-local, as they were.
+	for _, b := range []struct {
+		en  *dbEngine
+		due bool
+	}{{pubDB, pubFlagBackfill}, {privDB, privFlagBackfill}} {
+		if !b.due {
+			continue
+		}
+		if n, err := backfillFlagChanges(b.en); err != nil {
+			logger.LogErr(err, "failed to record already-flagged notes for sync")
+		} else if n > 0 {
+			logger.Info("Recorded already-flagged notes for sync", "count", n)
+		}
 	}
 
 	logger.Info("Databases initialized",

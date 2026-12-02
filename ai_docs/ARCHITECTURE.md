@@ -111,7 +111,7 @@ note_categories    (note_id, category_id, subcategories, created_at)
 
 -- Change tracking (disk only, not in cache)
 note_fragments             (id, bitmask, title, description, body, body_is_diff,
-                            tags, is_private, categories)
+                            tags, is_private, categories, is_flagged)
 note_changes               (id, guid, note_guid, note_fragment_id, operation,
                             user, created_at)
 note_change_sync_peers     (id, note_change_id, peer_id, synced_at)
@@ -359,6 +359,9 @@ User Action → CRUD Function → Change Record + Fragment
 | 0x10  | Tags                  | —                    |
 | 0x08  | IsPrivate             | —                    |
 | 0x04  | Categories            | —                    |
+| 0x02  | IsFlagged             | —                    |
+
+The follow-up flag (0x02, N-084) came late, so it is built to be harmless to older peers. They ignore the bit and the `is_flagged` key; it is not part of the "whole note" set that lets a relayed fragment create a note; a bit that arrives without a value counts as unclaimed; a toggle does not move `authored_at`; and the content checksum leaves the flag out. Upgrade the hub first: an older hub drops flag-only changes. On first open with the new column, each database records one "flagged" change per note already flagged, so every device ends up with the union of the flags.
 
 **Body diffs**: For note updates, the body field may contain a unified diff patch rather than the full body text. The `body_is_diff` flag indicates whether to apply the fragment as a patch (`true`) or a full replacement (`false`).
 

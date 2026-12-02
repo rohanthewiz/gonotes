@@ -209,7 +209,10 @@ func CreateNote(input NoteInput, userGUID string) (*Note, error) {
 		), note); err != nil {
 			return err
 		}
-		fragment := createFragmentFromInput(input, FragmentTitle|FragmentDescription|FragmentBody|FragmentTags|FragmentIsPrivate)
+		// The flag is claimed always, not only when set: a create is the
+		// whole note, and "not flagged" is part of it (N-084).
+		fragment := createFragmentFromInput(input,
+			FragmentTitle|FragmentDescription|FragmentBody|FragmentTags|FragmentIsPrivate|FragmentIsFlagged)
 		fragmentID, err := insertNoteFragment(tx, fragment)
 		if err != nil {
 			return serr.Wrap(err, "failed to record note fragment", "note_guid", input.GUID)
@@ -744,32 +747,75 @@ func SearchNotesByTitle(query string, userGUID string, limit int) ([]Note, error
 
 // ToggleNoteFlag flips is_flagged on a note in whichever database holds
 // it. Returns the updated note or nil if not found.
+//
+// The toggle is recorded as a sync change claiming only FragmentIsFlagged
+// (N-084), so the other devices see it. It moves neither updated_at nor
+// authored_at: a flag is not an edit to the note's text, and authored_at is
+// the last-writer-wins key a toggle must not win a content conflict with
+// (see FragmentIsFlagged).
 func ToggleNoteFlag(id int64, userGUID string) (*Note, error) {
-	existing, err := GetNoteByID(id, userGUID)
-	if err != nil {
-		return nil, err
-	}
-	if existing == nil {
-		return nil, nil
-	}
-	en := noteEngine(existing.IsPrivate)
+	// The new value is written explicitly rather than as NOT is_flagged, so
+	// the row and the change recorded beside it cannot disagree. That makes
+	// it a read-then-write, guarded by the version read with the note: if
+	// another write lands between the two, the UPDATE finds no row and the
+	// toggle starts over from a fresh read. Retrying is safe for the same
+	// reason as in SetNotePrivacy: each attempt computes the flip from the
+	// newest stored note. (Before N-084 the flip was computed in SQL, which
+	// needed no guard because nothing else had to agree with it.)
+	const attempts = 3
+	for range attempts {
+		existing, err := GetNoteByID(id, userGUID)
+		if err != nil {
+			return nil, err
+		}
+		if existing == nil {
+			return nil, nil
+		}
+		en := noteEngine(existing.IsPrivate)
 
-	// Flagging bumps the version, which means an open edit form goes stale when
-	// someone flags the note underneath it. That is the correct trade and not
-	// an oversight: the form carries is_flagged through its save unchanged (it
-	// has no flag control of its own), so a save that ignored the flag change
-	// would silently revert it. Better to stop and let the editor merge.
-	result, err := en.Exec(`
-		UPDATE notes SET is_flagged = NOT is_flagged, version = version + 1
-		WHERE id = ? AND created_by = ? AND deleted_at IS NULL`, id, userGUID)
-	if err != nil {
-		return nil, err
+		// Flagging bumps the version, which means an open edit form goes stale
+		// when someone flags the note underneath it. That is the correct trade
+		// and not an oversight: the form carries is_flagged through its save
+		// unchanged (it has no flag control of its own), so a save that
+		// ignored the flag change would silently revert it. Better to stop and
+		// let the editor merge.
+		flagged := !existing.IsFlagged
+		var updated int64
+		err = en.Tx(func(tx *dbEngine) error {
+			result, err := tx.Exec(`
+				UPDATE notes SET is_flagged = ?, version = version + 1
+				WHERE id = ? AND created_by = ? AND deleted_at IS NULL AND version = ?`,
+				flagged, id, userGUID, existing.Version)
+			if err != nil {
+				return err
+			}
+			if updated, _ = result.RowsAffected(); updated == 0 {
+				return nil // raced; nothing written, so nothing to record
+			}
+			// The change row commits with the write (N-066), in the note's own
+			// database.
+			fragmentID, err := insertNoteFragment(tx, NoteFragment{
+				Bitmask:   FragmentIsFlagged,
+				IsFlagged: sql.NullBool{Bool: flagged, Valid: true},
+			})
+			if err != nil {
+				return serr.Wrap(err, "failed to record flag fragment", "note_guid", existing.GUID)
+			}
+			if err := insertNoteChange(tx, GenerateChangeGUID(), existing.GUID, OperationUpdate,
+				sql.NullInt64{Int64: fragmentID, Valid: true}, userGUID); err != nil {
+				return serr.Wrap(err, "failed to record flag change", "note_guid", existing.GUID)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if updated != 0 {
+			return GetNoteByID(id, userGUID)
+		}
 	}
-	if n, _ := result.RowsAffected(); n == 0 {
-		return nil, nil
-	}
-
-	return GetNoteByID(id, userGUID)
+	return nil, serr.New("the note kept changing while its flag was being toggled; try again",
+		"note_id", strconv.FormatInt(id, 10))
 }
 
 // SetNotePrivacy moves a note to the given privacy and leaves every other

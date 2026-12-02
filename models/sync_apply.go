@@ -48,6 +48,9 @@ func ApplySyncNoteCreate(noteGUID, title string, fragment NoteFragment, authored
 	if fragment.IsPrivate.Valid {
 		isPrivate = fragment.IsPrivate.Bool
 	}
+	// A create from a peer older than N-084 says nothing about the flag, and
+	// a note nobody flagged is unflagged, so absent reads as false.
+	isFlagged := fragment.Bitmask&FragmentIsFlagged != 0 && fragment.IsFlagged.Valid && fragment.IsFlagged.Bool
 
 	// A create should never carry a diff — there is no base to apply it to.
 	// Permanent: the same create fails the same way however often it is sent.
@@ -64,9 +67,9 @@ func ApplySyncNoteCreate(noteGUID, title string, fragment NoteFragment, authored
 	// note that arrived by sync with a NULL version would sit outside the
 	// optimistic-concurrency guard entirely (0 means "unchecked").
 	query := `
-		INSERT INTO notes (id, guid, title, description, body, tags, is_private, created_by, updated_by,
+		INSERT INTO notes (id, guid, title, description, body, tags, is_private, is_flagged, created_by, updated_by,
 		                   authored_at, synced_at, version)
-		VALUES (nextval('notes_id_seq'), ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 1)
+		VALUES (nextval('notes_id_seq'), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, 1)
 		RETURNING ` + noteCols
 
 	// The note, its filing and its relay row commit together (N-066): a
@@ -75,7 +78,7 @@ func ApplySyncNoteCreate(noteGUID, title string, fragment NoteFragment, authored
 	note := &Note{}
 	err := en.Tx(func(tx *dbEngine) error {
 		if err := scanNoteRow(tx.QueryRow(query,
-			noteGUID, title, description, body, tags, isPrivate, createdBy, createdBy, authoredAt,
+			noteGUID, title, description, body, tags, isPrivate, isFlagged, createdBy, createdBy, authoredAt,
 		), note); err != nil {
 			return serr.Wrap(err, "failed to insert synced note")
 		}
@@ -115,6 +118,13 @@ func recordSyncNoteCreate(tx *dbEngine, note *Note, fragment NoteFragment, userG
 		syncFragment.Bitmask |= FragmentCategories
 		syncFragment.Categories = note.categoriesSnapshotForRelay(tx)
 	}
+	// The flag follows the same rule as the filing, for the same reason: a
+	// create from an older peer said nothing about it, and relaying
+	// "unflagged" on its behalf would clear a flag some other peer set.
+	if fragment.Bitmask&FragmentIsFlagged != 0 {
+		syncFragment.Bitmask |= FragmentIsFlagged
+		syncFragment.IsFlagged = sql.NullBool{Bool: note.IsFlagged, Valid: true}
+	}
 	fragmentID, err := insertNoteFragment(tx, syncFragment)
 	if err != nil {
 		return serr.Wrap(err, "failed to record sync note create fragment", "note_guid", noteGUID)
@@ -147,7 +157,16 @@ func ApplySyncNoteUpdate(noteGUID string, fragment NoteFragment, authoredAt time
 	// naming none of these. Returning early on fieldBits alone (as this once
 	// did) applied a refiling locally via the caller but never recorded it,
 	// so a hub swallowed every categories-only edit instead of fanning it out.
-	const fieldBits = FragmentTitle | FragmentDescription | FragmentBody | FragmentTags | FragmentIsPrivate
+	//
+	// contentBits are the row fields that are authored content: a change that
+	// claims any of them rewrites the row and takes the sender's authored_at.
+	// The flag is a row field too, but not content (FragmentIsFlagged), so a
+	// change that claims only the flag writes the flag and nothing else. Its
+	// sender's authored_at is just the note's previous authoring time, and
+	// writing it here could move this note's time backwards past an edit
+	// that reached this machine from a third one.
+	const contentBits = FragmentTitle | FragmentDescription | FragmentBody | FragmentTags | FragmentIsPrivate
+	const fieldBits = contentBits | FragmentIsFlagged
 	if fragment.Bitmask&(fieldBits|FragmentCategories) == 0 {
 		return nil
 	}
@@ -182,6 +201,9 @@ func ApplySyncNoteUpdate(noteGUID string, fragment NoteFragment, authoredAt time
 	}
 	if fragment.Bitmask&FragmentIsPrivate != 0 && fragment.IsPrivate.Valid {
 		resolved.IsPrivate = fragment.IsPrivate.Bool
+	}
+	if fragment.Bitmask&FragmentIsFlagged != 0 && fragment.IsFlagged.Valid {
+		resolved.IsFlagged = fragment.IsFlagged.Bool
 	}
 
 	src := noteEngine(existing.IsPrivate)
@@ -229,21 +251,39 @@ func ApplySyncNoteUpdate(noteGUID string, fragment NoteFragment, authoredAt time
 	// Each write and its relay row commit together (N-066).
 	if src == dst {
 		return dst.Tx(func(tx *dbEngine) error {
-			// Categories only (no row field claimed): the note row is
-			// untouched, version included. A local refiling does not bump the
-			// version either (link rows sit outside the optimistic-
-			// concurrency guard), and an apply must not make an open editor
-			// report a conflict over a field it never edits.
-			if fragment.Bitmask&fieldBits != 0 {
+			// Three shapes, by what the change claims:
+			//
+			//	content (± flag)   the whole row, authored_at from the sender
+			//	flag only          is_flagged alone, as a local toggle writes
+			//	                   it: the version bumps (an open editor
+			//	                   carries the flag through its save, see
+			//	                   ToggleNoteFlag), the times stay
+			//	neither            categories only: the row is untouched,
+			//	                   version included
+			//
+			// Categories only leaves the version alone because a local
+			// refiling does not bump it either (link rows sit outside the
+			// optimistic-concurrency guard), and an apply must not make an
+			// open editor report a conflict over a field it never edits.
+			switch {
+			case fragment.Bitmask&contentBits != 0:
 				if _, err := tx.Exec(`
-					UPDATE notes SET title = ?, description = ?, body = ?, tags = ?, is_private = ?,
+					UPDATE notes SET title = ?, description = ?, body = ?, tags = ?, is_private = ?, is_flagged = ?,
 					    authored_at = ?, synced_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP,
 					    version = version + 1
 					WHERE guid = ? AND deleted_at IS NULL`,
 					resolved.Title, resolved.Description, resolved.Body, resolved.Tags, resolved.IsPrivate,
-					authoredAt, noteGUID,
+					resolved.IsFlagged, authoredAt, noteGUID,
 				); err != nil {
 					return serr.Wrap(err, "failed to update note from sync")
+				}
+			case fragment.Bitmask&FragmentIsFlagged != 0:
+				if _, err := tx.Exec(`
+					UPDATE notes SET is_flagged = ?, synced_at = CURRENT_TIMESTAMP, version = version + 1
+					WHERE guid = ? AND deleted_at IS NULL`,
+					resolved.IsFlagged, noteGUID,
+				); err != nil {
+					return serr.Wrap(err, "failed to update note flag from sync")
 				}
 			}
 			return relay(tx)
@@ -262,7 +302,7 @@ func ApplySyncNoteUpdate(noteGUID string, fragment NoteFragment, authoredAt time
 	err = dst.Tx(func(tx *dbEngine) error {
 		if _, err := tx.Exec(insertQuery,
 			existing.ID, existing.GUID, resolved.Title, resolved.Description, resolved.Body, resolved.Tags,
-			resolved.IsPrivate, existing.IsFlagged, existing.CreatedBy, existing.UpdatedBy,
+			resolved.IsPrivate, resolved.IsFlagged, existing.CreatedBy, existing.UpdatedBy,
 			existing.CreatedAt, now, authoredAt, existing.DeletedAt, existing.Version+1,
 		); err != nil {
 			return serr.Wrap(err, "failed to insert moved note during sync privacy flip")
@@ -581,6 +621,9 @@ func noteRelayFragment(en *dbEngine, note *Note, bitmask int16) NoteFragment {
 	}
 	if bitmask&FragmentCategories != 0 {
 		fragment.Categories = note.categoriesSnapshotForRelay(en)
+	}
+	if bitmask&FragmentIsFlagged != 0 {
+		fragment.IsFlagged = sql.NullBool{Bool: note.IsFlagged, Valid: true}
 	}
 	return fragment
 }

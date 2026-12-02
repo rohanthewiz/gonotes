@@ -54,6 +54,7 @@ type NoteFragment struct {
 	IsPrivate   sql.NullBool   // New privacy value (if changed)
 	Categories  sql.NullString // JSON array of category changes
 	BodyIsDiff  bool           // True if Body contains a diff patch
+	IsFlagged   sql.NullBool   // New follow-up flag value (if changed); see FragmentIsFlagged
 }
 
 // Bitmask constants indicate which fields are active in a NoteFragment.
@@ -64,7 +65,39 @@ const (
 	FragmentTags        = 0x10 // 16  - bit 4
 	FragmentIsPrivate   = 0x08 // 8   - bit 3
 	FragmentCategories  = 0x04 // 4   - bit 2
+	FragmentIsFlagged   = 0x02 // 2   - bit 1
 )
+
+// FragmentIsFlagged carries the follow-up flag (N-084). Until it existed the
+// flag had no bit, a toggle recorded no change, and a note flagged on one
+// device stayed unflagged on every other one.
+//
+// It is a late addition to a wire that older peers still speak, so it is
+// defined to be harmless to them and from them:
+//
+//	old receiver   ignores the bit (it tests only the bits it knows) and
+//	               the "is_flagged" JSON field (encoding/json skips unknown
+//	               keys). The flag stays device-local there, as before.
+//	old hub        drops a flag-only change (ApplySyncNoteUpdate returned
+//	               early on "no field it knows"), and relays a mixed one
+//	               with the bit set but no value. Hence: upgrade the hub
+//	               first, and a bit that arrives without a value is read
+//	               as "unclaimed" (noteFragmentFromOutput clears it).
+//	old sender     never sets it, so its creates leave the flag at false
+//	               and its updates leave it alone.
+//
+// Three choices follow from that, and from what the flag is:
+//
+//   - It is not one of wholeNoteFieldBits. Those decide whether a relayed
+//     fragment can build a note from nothing; an old sender's full snapshot
+//     lacks this bit and must still qualify.
+//   - A toggle does not move authored_at. authored_at is the last-writer-wins
+//     key for content, and a flag toggle must not let a device win a conflict
+//     over a real edit made elsewhere. Concurrent toggles of the flag itself
+//     are then settled like concurrent refilings (which do not move it
+//     either): on equal times the hub's side wins.
+//   - It is left out of the content checksum (computeContentChecksum), so a
+//     hub and a spoke on either side of this change still compare equal.
 
 // NoteChangeSyncPeer tracks which peers have received each change.
 type NoteChangeSyncPeer struct {
@@ -97,6 +130,9 @@ func computeChangeBitmask(existing *Note, input NoteInput) int16 {
 	}
 	if existing.IsPrivate != input.IsPrivate {
 		bitmask |= FragmentIsPrivate
+	}
+	if existing.IsFlagged != input.IsFlagged {
+		bitmask |= FragmentIsFlagged
 	}
 
 	// Category changes are tracked separately via the note_categories table.
@@ -162,6 +198,9 @@ func createFragmentFromInput(input NoteInput, bitmask int16) NoteFragment {
 	if bitmask&FragmentIsPrivate != 0 {
 		fragment.IsPrivate = sql.NullBool{Bool: input.IsPrivate, Valid: true}
 	}
+	if bitmask&FragmentIsFlagged != 0 {
+		fragment.IsFlagged = sql.NullBool{Bool: input.IsFlagged, Valid: true}
+	}
 	return fragment
 }
 
@@ -188,8 +227,8 @@ func createDeltaFragment(existing *Note, input NoteInput, bitmask int16) NoteFra
 // which database the fragment lives in.
 func insertNoteFragment(en *dbEngine, fragment NoteFragment) (int64, error) {
 	query := `
-		INSERT INTO note_fragments (id, bitmask, title, description, body, tags, is_private, categories, body_is_diff)
-		VALUES (nextval('note_fragments_id_seq'), ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO note_fragments (id, bitmask, title, description, body, tags, is_private, categories, body_is_diff, is_flagged)
+		VALUES (nextval('note_fragments_id_seq'), ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING id
 	`
 	var fragmentID int64
@@ -203,6 +242,7 @@ func insertNoteFragment(en *dbEngine, fragment NoteFragment) (int64, error) {
 		fragment.IsPrivate,
 		fragment.Categories,
 		fragment.BodyIsDiff,
+		fragment.IsFlagged,
 	).Scan(&fragmentID)
 	if err != nil {
 		return 0, serr.Wrap(err, "failed to insert note fragment")
@@ -232,7 +272,7 @@ func insertNoteChange(en *dbEngine, changeGUID, noteGUID string, operation int32
 // (routed by the id range). Returns nil if not found.
 func GetNoteFragment(id int64) (*NoteFragment, error) {
 	query := `
-		SELECT id, bitmask, title, description, body, tags, is_private, categories, body_is_diff
+		SELECT id, bitmask, title, description, body, tags, is_private, categories, body_is_diff, is_flagged
 		FROM note_fragments
 		WHERE id = ?
 	`
@@ -247,6 +287,7 @@ func GetNoteFragment(id int64) (*NoteFragment, error) {
 		&fragment.IsPrivate,
 		&fragment.Categories,
 		&fragment.BodyIsDiff,
+		&fragment.IsFlagged,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil

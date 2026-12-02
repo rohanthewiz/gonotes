@@ -351,9 +351,11 @@ func unionNoteBitmask(grp []NoteChange, operation int32) int16 {
 }
 
 // allNoteFragmentBits is every field a note fragment can carry: what a
-// receiver needs to build the note from nothing.
+// receiver needs to build the note from nothing. It includes the flag
+// (N-084), so a compacted create, a hub's full snapshot and a resend all
+// bring it along; a receiver from before N-084 ignores that bit.
 const allNoteFragmentBits = FragmentTitle | FragmentDescription | FragmentBody |
-	FragmentTags | FragmentIsPrivate | FragmentCategories
+	FragmentTags | FragmentIsPrivate | FragmentCategories | FragmentIsFlagged
 
 // allCategoryFragmentBits is the category counterpart.
 const allCategoryFragmentBits = CatFragmentName | CatFragmentDescription | CatFragmentSubcategories
@@ -380,6 +382,9 @@ func noteSnapshotFragment(note *Note, bitmask int16) (NoteFragment, error) {
 	}
 	if bitmask&FragmentIsPrivate != 0 {
 		fragment.IsPrivate = sql.NullBool{Bool: note.IsPrivate, Valid: true}
+	}
+	if bitmask&FragmentIsFlagged != 0 {
+		fragment.IsFlagged = sql.NullBool{Bool: note.IsFlagged, Valid: true}
 	}
 	if bitmask&FragmentCategories != 0 {
 		mappingsJSON, err := noteCategoryMappingsJSON(note.ID)

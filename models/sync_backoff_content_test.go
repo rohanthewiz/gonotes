@@ -56,7 +56,8 @@ func TestContentChecksumFollowsWhatItemsSay(t *testing.T) {
 		t.Fatal("the checksum is not deterministic")
 	}
 
-	// Not content: the flag (not synced) and the version it bumps.
+	// Not content: the flag (synced since N-084, but left out of the checksum
+	// so peers on either side of that change agree) and the version it bumps.
 	if _, err := ToggleNoteFlag(note.ID, "u"); err != nil {
 		t.Fatal(err)
 	}

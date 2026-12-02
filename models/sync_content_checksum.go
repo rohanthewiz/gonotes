@@ -26,6 +26,11 @@ import (
 // stored either), a note's filing is its category GUIDs with their selected
 // subcategories, each list sorted. Ids, versions and timestamps are left out:
 // each machine assigns its own.
+//
+// The follow-up flag is left out too, although sync carries it since N-084.
+// Both sides compute this independently and compare, so adding a field means
+// a hub and a spoke on either side of the change disagree on every note, for
+// good. A flag that disagrees is not worth that.
 func computeContentChecksum(userGUID string) (string, error) {
 	var lines []string
 

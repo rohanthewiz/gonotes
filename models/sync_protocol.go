@@ -52,6 +52,11 @@ type NoteFragmentOutput struct {
 	Tags        *string `json:"tags,omitempty"`
 	IsPrivate   *bool   `json:"is_private,omitempty"`
 	Categories  *string `json:"categories,omitempty"`
+	// IsFlagged is FragmentIsFlagged's value. omitempty keeps it off the wire
+	// for every fragment that does not claim the flag, so what an older peer
+	// receives is byte-for-byte what it did before N-084 unless the flag
+	// actually changed, and then it is a key it ignores.
+	IsFlagged *bool `json:"is_flagged,omitempty"`
 }
 
 // CategoryFragmentOutput is the JSON-friendly version of CategoryFragment.
@@ -154,6 +159,9 @@ func noteFragmentToOutput(f *NoteFragment) *NoteFragmentOutput {
 	if f.Categories.Valid {
 		out.Categories = &f.Categories.String
 	}
+	if f.IsFlagged.Valid {
+		out.IsFlagged = &f.IsFlagged.Bool
+	}
 	return out
 }
 
@@ -202,6 +210,18 @@ func noteFragmentFromOutput(out *NoteFragmentOutput) NoteFragment {
 	}
 	if out.Categories != nil {
 		f.Categories = sql.NullString{String: *out.Categories, Valid: true}
+	}
+	// The flag bit counts only with a value. A hub from before N-084 relays
+	// a fragment's bitmask as it got it but snapshots only the fields it
+	// knows, so a change that claimed the flag reaches the next peer with
+	// the bit set and no value. Left set, the receiver would "apply" its own
+	// flag and record a relay claiming it, asserting a value nobody sent.
+	// Cleared here, at the one place every received fragment passes, it is
+	// a change that says nothing about the flag, which is the truth.
+	if out.IsFlagged != nil {
+		f.IsFlagged = sql.NullBool{Bool: *out.IsFlagged, Valid: true}
+	} else {
+		f.Bitmask &^= FragmentIsFlagged
 	}
 	return f
 }
@@ -650,6 +670,10 @@ func applyIncomingCategoryChange(change SyncChange) error {
 // wholeNoteFieldBits are the fields stored on the note row. A fragment that
 // claims all of them, with the body as text rather than a diff, describes a
 // whole note; the categories bit is filing, which a note can lack.
+//
+// The flag bit (also on the note row) is deliberately not one of them: a full
+// snapshot from a peer older than N-084 cannot carry it and is still a whole
+// note. A whole note that says nothing about the flag lands unflagged.
 const wholeNoteFieldBits = FragmentTitle | FragmentDescription | FragmentBody | FragmentTags | FragmentIsPrivate
 
 // isWholeNoteFragment reports whether a fragment can stand in for a create.
@@ -770,9 +794,13 @@ func getNoteSnapshot(noteGUID, userGUID string) (*SyncChange, error) {
 	}
 
 	// Build a full-snapshot fragment with all fields populated
+	// The flag rides along (N-084): a peer repaired from this copy should end
+	// up with the note as the hub holds it, flag included.
 	fragment := &NoteFragmentOutput{
-		Bitmask: FragmentTitle | FragmentDescription | FragmentBody | FragmentTags | FragmentIsPrivate,
+		Bitmask: FragmentTitle | FragmentDescription | FragmentBody | FragmentTags | FragmentIsPrivate | FragmentIsFlagged,
 	}
+	isFlagged := note.IsFlagged
+	fragment.IsFlagged = &isFlagged
 	title := note.Title
 	fragment.Title = &title
 	if note.Description.Valid {

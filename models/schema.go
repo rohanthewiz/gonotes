@@ -260,8 +260,18 @@ func (en *dbEngine) createNoteSchema(offset int64) error {
 		tags         VARCHAR,
 		is_private   BOOLEAN,
 		categories   VARCHAR,
-		body_is_diff BOOLEAN DEFAULT false
+		body_is_diff BOOLEAN DEFAULT false,
+		is_flagged   BOOLEAN
 	)`); err != nil {
+		return err
+	}
+	// is_flagged carries FragmentIsFlagged's value (N-084). It is nullable
+	// like every other value column here: NULL is "this fragment says nothing
+	// about the flag", which is what every row written before it existed
+	// means. No backfill SQL for the same reason. The one-time recording of
+	// already-flagged notes is backfillFlagChanges, which InitDB runs when
+	// flagBackfillDue saw this column missing before this ALTER.
+	if err := en.ensureColumn("note_fragments", "is_flagged", "BOOLEAN", ""); err != nil {
 		return err
 	}
 

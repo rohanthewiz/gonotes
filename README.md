@@ -122,6 +122,7 @@ GoNotes supports syncing notes and categories between machines using a **hub-spo
 - **Cycles do not run on their own by default.** The spoke asks — after two hours unsynced (configurable), and on the way out — and syncs when told. `GONOTES_SYNC_MODE=auto` restores the background timer. See [When does a sync actually happen?](#when-does-a-sync-actually-happen).
 - Conflict resolution is automatic: **delete-wins** (deletes take priority), then **last-writer-wins** on `authored_at` timestamp. All conflicts are logged to a `sync_conflicts` table for auditing.
 - Changes are tracked at the field level using bitmask-driven delta fragments, with body diffs for efficient storage of large note edits.
+- The **follow-up flag syncs** too. Toggling it is not an edit, so it does not change a note's authoring time. **Upgrade the hub before its spokes**: a hub from before flag sync drops flag changes. The first start after the upgrade announces, once, every note each machine had already flagged, so every device ends up with all of those flags.
 - All sync data is **user-scoped** on the hub — each spoke only sees its own user's notes and categories.
 
 ### Hub Setup

@@ -85,11 +85,15 @@ func TestNoteChangeOnCreate(t *testing.T) {
 			t.Fatal("expected fragment to exist")
 		}
 
-		// Check that bitmask includes all fields
+		// Check that bitmask includes all fields, the follow-up flag among
+		// them since N-084 (a create is the whole note, "not flagged" included)
 		expectedBitmask := int16(models.FragmentTitle | models.FragmentDescription |
-			models.FragmentBody | models.FragmentTags | models.FragmentIsPrivate)
+			models.FragmentBody | models.FragmentTags | models.FragmentIsPrivate | models.FragmentIsFlagged)
 		if fragment.Bitmask != expectedBitmask {
 			t.Errorf("expected bitmask %d, got %d", expectedBitmask, fragment.Bitmask)
+		}
+		if !fragment.IsFlagged.Valid || fragment.IsFlagged.Bool {
+			t.Errorf("expected the create to claim is_flagged = false, got %v", fragment.IsFlagged)
 		}
 
 		// Verify fragment data
