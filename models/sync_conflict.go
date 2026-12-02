@@ -65,6 +65,11 @@ func DetectCategoryConflict(remoteChange SyncChange) (*CategoryChange, error) {
 // ResolveConflict applies the resolution rules and returns the winning
 // change: delete-wins first, then last-writer-wins on authored_at (equal
 // timestamps default to remote, giving hub authority).
+//
+// It only decides. Making the decision stick is the caller's: the spoke's
+// unsent edits to the item go out in the same sync cycle, and unless they
+// are rewritten to match the outcome, the hub applies them over it (see
+// settleRemoteWin and settleLocalWin in sync_conflict_settle.go).
 func ResolveConflict(local, remote SyncChange) (winner SyncChange, resolution string, err error) {
 	if remote.Operation == OperationDelete {
 		return remote, "delete_wins_remote", nil

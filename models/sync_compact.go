@@ -49,6 +49,10 @@ import (
 // fragments are deleted. That is the point (an unsynced log is the only thing
 // they are for), but it is also why nothing calls this on its own: it runs
 // when a user asks, or when GONOTES_SYNC_COMPACT explicitly opts a spoke in.
+// The one exception is narrower than a pass: after a pull resolves a conflict
+// over an item, that item's unsent changes alone are rewritten, so the push
+// carries the item as resolved instead of the edits as recorded (see
+// sync_conflict_settle.go).
 // ============================================================================
 
 // CompactionResult reports what one compaction pass did. Counts are of

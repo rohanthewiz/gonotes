@@ -1290,9 +1290,12 @@ func (sc *SyncClient) applyChangeWithConflictDetection(change SyncChange) error 
 			"resolution", resolution,
 		)
 
-		// If local wins, skip applying the remote change
+		// If local wins, the remote change is not applied over the local
+		// edits. Its fields that no local edit claims still are, and the
+		// local edits are rewritten as the item now stands, so the push lands
+		// the winner on the hub exactly as it is here (sync_conflict_settle.go).
 		if winner.GUID == localAsSyncChange.GUID {
-			return nil
+			return settleLocalWin(sc.peerID, localAsSyncChange, change)
 		}
 		// Otherwise fall through to apply the remote change
 	}
@@ -1307,6 +1310,14 @@ func (sc *SyncClient) applyChangeWithConflictDetection(change SyncChange) error 
 	// the next push from sending the hub its own change back. Symmetric with
 	// what the hub does for a spoke's push; see MarkChangeGUIDSyncedToPeer.
 	MarkChangeGUIDSyncedToPeer(change.GUID, sc.peerID)
+
+	// The remote change won and is applied, but the local edits it beat are
+	// still queued for this cycle's push. Sent as recorded, they would land
+	// on the hub over the winner, and the hub would never hand the result
+	// back. They are rewritten as the item now stands instead.
+	if hasConflict {
+		settleRemoteWin(sc.peerID, change)
+	}
 	return nil
 }
 
