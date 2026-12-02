@@ -281,7 +281,7 @@ func (s *formScreen) summarize() tea.Cmd {
 	s.summarizing = true
 	return tea.Batch(
 		status("Summarizing "+strconv.Itoa(len(body))+" characters…"),
-		summarizeTextCmd(s.sess.store, body, summarizeIntoForm),
+		summarizeTextCmd(s.sess.store, body, summarizeIntoForm, s),
 	)
 }
 

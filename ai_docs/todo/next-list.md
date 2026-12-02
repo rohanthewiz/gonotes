@@ -63,15 +63,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   through glamour inside `View()` and shows one screenful, and its cache is
   dropped whenever the detail view's different wrap width is used.
 
-- **N-078** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  TUI async replies go to whichever screen is on top. A summary can land in
-  a different note's form than the one that asked, or replace text typed
-  while waiting; a list load that returns after `n` was pressed is dropped
-  and the list stays empty; two loads in flight finish in either order.
-  Replies carry no request identity, and there is no refresh key. Stamp a
-  generation on list loads, carry the requesting form on summary replies,
-  and add a refresh binding.
-
 - **N-079** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   TUI, with a `/` filter applied: any reload (back from a note, flag,
   delete, save) returns to page 1 and pagination stays at one page, so
@@ -227,6 +218,23 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-078** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0050-n085-n078-n079-backups-tui-replies` — TUI async replies went to whichever
+  screen was on top. Done:
+  - **List loads** carry the browse screen's load generation
+    (`reloadNotes` stamps it, `notesLoadedMsg.gen`) and the root routes
+    them, and lock badges, to the browse screen wherever it is in the
+    stack; an older generation than the newest asked is dropped.
+  - **Summaries** carry the form that asked and the body it sent
+    (`summarizeDoneMsg.form/source`): applied to that form only, and not
+    at all if its body changed while waiting (the status says why).
+  - **`R` reloads** the list (keys.Refresh; `Reload` was taken by the
+    stale-write dialog).
+  Tests: `tui/replies_test.go` (load under a form, out-of-order loads, the
+  summary's target and a typed-over body, `R`); without the routing the
+  first fails with an empty list. Narrow-browse golden regenerated (style
+  codes for the cut footer entry only).
 
 - **N-085** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0050-n085-n078-n079-backups-tui-replies` — Backup follow-ups. Done:

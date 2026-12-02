@@ -77,6 +77,7 @@ type keyMap struct {
 	// clipboard in the list, the body on the form. Two bindings rather than one
 	// so each footer can name the thing that screen actually summarizes (the
 	// same reason SelectSub and TogglePrivate share the space bar apart).
+	Refresh       key.Binding // browse: R, fetch the list again (N-078)
 	SummarizeClip key.Binding // browse: clipboard → a new note
 	Summarize     key.Binding // form: the body being edited, in place
 
@@ -290,6 +291,14 @@ func defaultKeyMap() keyMap {
 		SummarizeClip: key.NewBinding(
 			key.WithKeys("ctrl+r"),
 			key.WithHelp("ctrl+r", "summarize clipboard"),
+		),
+		// Refresh is R: browse spends the bare lower-case letters on note
+		// actions, r included on the category screens, and the shifted letter
+		// is free there and on the list widget. (Reload is the stale-write
+		// dialog's "load theirs".)
+		Refresh: key.NewBinding(
+			key.WithKeys("R"),
+			key.WithHelp("R", "reload"),
 		),
 		Summarize: key.NewBinding(
 			key.WithKeys("ctrl+r"),
@@ -580,7 +589,7 @@ func (k keyMap) browseHelp() []key.Binding {
 	// Query sits between Categories and Duplicate: it is the other way of
 	// narrowing the list, so it belongs beside the one people already know, and
 	// it is worth a footer slot on any terminal wide enough to show the pair.
-	return []key.Binding{k.Open, k.New, k.Edit, k.Delete, k.Flag, k.Categories, k.Query, k.Duplicate, k.Sync, k.SummarizeClip, k.Quit}
+	return []key.Binding{k.Open, k.New, k.Edit, k.Delete, k.Flag, k.Categories, k.Query, k.Duplicate, k.Sync, k.SummarizeClip, k.Refresh, k.Quit}
 }
 
 // queryHelp is the advanced-search footer. Accept comes first because it is

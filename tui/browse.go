@@ -38,6 +38,10 @@ type browseScreen struct {
 	sess *session
 	list list.Model
 
+	// loadGen counts list loads; each reply carries the generation it was
+	// asked under, and only the newest is applied (see reloadNotes).
+	loadGen int
+
 	// catFilter is the active category filter; nil means "all notes".
 	catFilter *models.Category
 	// subFilter narrows catFilter to the notes carrying ALL of these
@@ -451,7 +455,28 @@ func subMatchSuffix(subs []string, match models.SubcategoryMatch) string {
 	return " (any)"
 }
 
+// reloadNotes asks for the list under the current filter, stamped with a new
+// generation (N-078). Replies are routed to this screen by the root wherever
+// it sits in the stack: they used to go to whichever screen was on top, so a
+// load that finished after `n` opened a form was dropped and the list stayed
+// empty. And two loads in flight (a filter typed quickly, a save landing) can
+// finish in either order, so a reply older than the newest asked is ignored.
 func (s *browseScreen) reloadNotes() tea.Cmd {
+	s.loadGen++
+	gen := s.loadGen
+	load := s.loadNotesForFilter()
+	return func() tea.Msg {
+		msg := load()
+		if nl, ok := msg.(notesLoadedMsg); ok {
+			nl.gen = gen
+			return nl
+		}
+		return msg
+	}
+}
+
+// loadNotesForFilter is the load command for the current filter, unstamped.
+func (s *browseScreen) loadNotesForFilter() tea.Cmd {
 	// A query supersedes the category filter rather than composing with it.
 	// Routing it through the same notesLoadedMsg as every other load is what
 	// makes a query result an ordinary list: the preview pane, the lock badges,
@@ -487,6 +512,9 @@ func (s *browseScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 		return s, nil
 
 	case notesLoadedMsg:
+		if msg.gen != 0 && msg.gen != s.loadGen {
+			return s, nil // an older load finished after a newer one was asked
+		}
 		if msg.err != nil {
 			return s, statusErr(msg.err, "Failed to load notes")
 		}
@@ -667,6 +695,11 @@ func (s *browseScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			// A dirty form can never be one of those layers: it raises the
 			// unsaved-changes dialog before it lets esc past. See formScreen.
 			return s, s.leave()
+
+		case key.Matches(msg, keys.Refresh):
+			// There was no way to ask for the list again: changes made in the
+			// web UI or by sync stayed invisible until something else reloaded.
+			return s, tea.Batch(s.refresh(), status("Reloading…"))
 
 		case key.Matches(msg, keys.Open):
 			if n := s.selectedNote(); n != nil {

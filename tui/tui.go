@@ -479,6 +479,17 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return statusNote{text: "Backup failed: " + msg.status.LastError, isErr: true}
 		}
 
+	case notesLoadedMsg, locksLoadedMsg:
+		// List data belongs to the browse screen wherever it sits, not to
+		// whatever is on top (N-078). See reloadNotes.
+		for i, sc := range m.stack {
+			if b, ok := sc.(*browseScreen); ok {
+				updated, cmd := b.Update(msg)
+				m.stack[i] = updated
+				return m, cmd
+			}
+		}
+
 	case statusNote:
 		m.statusText = msg.text
 		m.statusErr = msg.isErr
@@ -579,4 +590,14 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return string(r[:n-1]) + "…"
+}
+
+// onStack reports whether a screen is still open somewhere in the stack.
+func (m appModel) onStack(sc screen) bool {
+	for _, s := range m.stack {
+		if s == sc {
+			return true
+		}
+	}
+	return false
 }

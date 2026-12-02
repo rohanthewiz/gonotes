@@ -129,6 +129,10 @@ func registerCmd(st Store, username, password string) tea.Cmd {
 type notesLoadedMsg struct {
 	notes []models.Note
 	err   error
+	// gen is the browse screen's load generation when it asked (0 for a load
+	// it did not stamp). Only the newest load is applied: two in flight can
+	// finish in either order, and the older one must not win (N-078).
+	gen int
 }
 
 // loadNotesCmd fetches all of the user's notes — see Store.ListNotes for why

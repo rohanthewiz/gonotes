@@ -63,6 +63,13 @@ type summarizeStartedMsg struct {
 // summarizeDoneMsg is one finished summary, successful or not.
 type summarizeDoneMsg struct {
 	target summarizeTarget
+	// form and source are the form that asked and the body it sent, for the
+	// form door (N-078): the summary goes into that form only, and only if
+	// its body is still that text. It used to go into whatever form was on
+	// top when it arrived, which could be another note's, and to replace
+	// whatever had been typed while the model worked.
+	form   *formScreen
+	source string
 	res    *summarize.Result
 	err    error
 }
@@ -89,11 +96,12 @@ func summarizeClipboardCmd(store Store) tea.Cmd {
 	}
 }
 
-// summarizeTextCmd is the form door: summarize text already in hand.
-func summarizeTextCmd(store Store, text string, target summarizeTarget) tea.Cmd {
+// summarizeTextCmd is the form door: summarize text already in hand. form is
+// the form that asked (nil for the clipboard door).
+func summarizeTextCmd(store Store, text string, target summarizeTarget, form *formScreen) tea.Cmd {
 	return func() tea.Msg {
 		res, err := store.Summarize(text, "")
-		return summarizeDoneMsg{target: target, res: res, err: err}
+		return summarizeDoneMsg{target: target, form: form, source: text, res: res, err: err}
 	}
 }
 
@@ -103,7 +111,9 @@ func (m appModel) summarizeDone(msg summarizeDoneMsg) tea.Cmd {
 	// The form's spinner-equivalent has to come down on every path, including
 	// the ones where the form is no longer on screen (in which case this finds
 	// nothing and does nothing).
-	if f, ok := m.top().(*formScreen); ok {
+	if msg.form != nil {
+		msg.form.summarizing = false
+	} else if f, ok := m.top().(*formScreen); ok {
 		f.summarizing = false
 	}
 
@@ -118,13 +128,18 @@ func (m appModel) summarizeDone(msg summarizeDoneMsg) tea.Cmd {
 	}
 
 	if msg.target == summarizeIntoForm {
-		f, ok := m.top().(*formScreen)
-		if !ok {
+		f := msg.form
+		if f == nil || !m.onStack(f) {
 			// The user left the form while the model was working. Nothing is
 			// lost — the body they were editing is exactly as they left it —
 			// but they asked for something and deserve to hear what became of
 			// it rather than watch it disappear.
 			return status("Summary discarded — the note form was closed")
+		}
+		if f.body.Value() != msg.source {
+			// Typed into while the model worked: replacing the body now would
+			// throw that typing away.
+			return status("Summary discarded — the body changed while it was being written; ctrl+r to summarize again")
 		}
 		return status(f.applySummary(msg.res))
 	}

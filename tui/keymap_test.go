@@ -138,7 +138,7 @@ func TestHelpSetsAreHandled(t *testing.T) {
 			handled: []key.Binding{
 				keys.Open, keys.New, keys.Edit, keys.Delete,
 				keys.Flag, keys.Categories, keys.Quit, keys.Back,
-				keys.Duplicate, keys.Sync, keys.SummarizeClip, keys.Query,
+				keys.Duplicate, keys.Sync, keys.SummarizeClip, keys.Query, keys.Refresh,
 				// The capture door. It is handled but deliberately NOT
 				// advertised — see captureHint in capture.go.
 				keys.Capture,
