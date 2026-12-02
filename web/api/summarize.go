@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"gonotes/summarize"
@@ -65,6 +66,9 @@ func Summarize(ctx rweb.Context) error {
 	var req struct {
 		Text  string `json:"text"`
 		Model string `json:"model"`
+		// RequestID names this run so the page can cancel it
+		// (DELETE /api/v1/summarize/:id) when it goes away. Optional.
+		RequestID string `json:"request_id"`
 	}
 	if err := json.Unmarshal(ctx.Request().Body(), &req); err != nil {
 		return writeError(ctx, http.StatusBadRequest, "invalid request body")
@@ -84,9 +88,26 @@ func Summarize(ctx rweb.Context) error {
 		return writeError(ctx, http.StatusServiceUnavailable,
 			"summarizing needs the 'claude' CLI on this machine's PATH")
 	}
+	if req.Model != "" && !summarize.ValidModel(req.Model) {
+		return writeError(ctx, http.StatusBadRequest, summarize.ErrBadModel.Error())
+	}
+
+	// At most maxSummaries model calls at once on this server (N-083): each
+	// is a `claude` process that can run for minutes, and nothing bounded
+	// how many a burst of requests started. A full server says so at once
+	// rather than queueing a request for minutes.
+	release, ok := acquireSummarySlot()
+	if !ok {
+		ctx.Response().SetHeader("Retry-After", "15")
+		return writeError(ctx, http.StatusTooManyRequests, "the summarizer is busy with other requests; try again shortly")
+	}
+	defer release()
 
 	cCtx, cancel := context.WithTimeout(context.Background(), summarizeTimeout)
 	defer cancel()
+	if req.RequestID != "" {
+		defer registerSummary(userGUID+"/"+req.RequestID, cancel)()
+	}
 
 	res, err := summarize.Summarize(cCtx, req.Text, req.Model)
 	if err != nil {
@@ -97,9 +118,64 @@ func Summarize(ctx rweb.Context) error {
 		//
 		// The note text itself is NEVER logged — only the failure. Bodies do not
 		// go to disk outside the database.
+		//
+		// err.Error() is the root error's text, which summarize makes a
+		// sentence a person can act on (summarize.CLIError); it was "exit
+		// status 1" (N-083).
 		logger.LogErr(err, "summarize failed", "user", userGUID)
 		return writeError(ctx, http.StatusBadGateway, err.Error())
 	}
 
 	return writeSuccess(ctx, http.StatusOK, res)
+}
+
+// maxSummaries bounds concurrent summarizer processes on one server.
+const maxSummaries = 2
+
+var (
+	summarySlots = make(chan struct{}, maxSummaries)
+	// runningSummaries maps "<user>/<request id>" to the cancel func of a
+	// run in progress, for CancelSummarize.
+	runningSummaries sync.Map
+)
+
+// CancelSummarize handles DELETE /api/v1/summarize/:id: stop the caller's run
+// with that request id. The page sends it when it is closed or navigates
+// away mid-summary (N-083); rweb gives a handler no signal that its client
+// has gone, so without it the `claude` process ran its full course for a
+// result nobody would receive. Unknown ids are not an error: the run may
+// have just finished.
+func CancelSummarize(ctx rweb.Context) error {
+	userGUID := GetCurrentUserGUID(ctx)
+	if userGUID == "" {
+		return writeError(ctx, http.StatusUnauthorized, "authentication required")
+	}
+	cancelled := cancelSummary(userGUID + "/" + ctx.Request().Param("id"))
+	return writeSuccess(ctx, http.StatusOK, map[string]bool{"cancelled": cancelled})
+}
+
+// acquireSummarySlot takes one of the maxSummaries slots without waiting.
+func acquireSummarySlot() (release func(), ok bool) {
+	select {
+	case summarySlots <- struct{}{}:
+		return func() { <-summarySlots }, true
+	default:
+		return nil, false
+	}
+}
+
+// registerSummary records a run's cancel func under key; the returned func
+// forgets it again.
+func registerSummary(key string, cancel context.CancelFunc) (forget func()) {
+	runningSummaries.Store(key, cancel)
+	return func() { runningSummaries.Delete(key) }
+}
+
+// cancelSummary cancels the run under key, reporting whether there was one.
+func cancelSummary(key string) bool {
+	if v, ok := runningSummaries.LoadAndDelete(key); ok {
+		v.(context.CancelFunc)()
+		return true
+	}
+	return false
 }

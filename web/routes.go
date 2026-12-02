@@ -153,6 +153,7 @@ func setupRoutes(s *rweb.Server) {
 	// feature. POST does one summary and stores nothing.
 	s.Get("/api/v1/summarize", api.SummarizeStatus)
 	s.Post("/api/v1/summarize", api.Summarize)
+	s.Delete("/api/v1/summarize/:id", api.CancelSummarize) // stop a run the page no longer wants
 
 	// =========================================
 	// Sync control endpoints (spoke-side UI)

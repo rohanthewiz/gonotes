@@ -28,8 +28,10 @@ package summarize
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 
 	"github.com/rohanthewiz/serr"
@@ -126,6 +128,9 @@ func Summarize(ctx context.Context, text, model string) (*Result, error) {
 	if strings.TrimSpace(model) == "" {
 		model = DefaultModel
 	}
+	if !ValidModel(model) {
+		return nil, ErrBadModel
+	}
 
 	raw, err := runner(ctx, model, text)
 	if err != nil {
@@ -169,11 +174,67 @@ func runClaudeCLI(ctx context.Context, model, text string) (string, error) {
 		// error comes back on stdout with a non-zero exit. An error that names
 		// neither ("exit status 1") is unactionable, and this is the one place
 		// with anything to say.
-		return "", serr.Wrap(err, "summarizer exited with an error",
-			"stderr", truncate(strings.TrimSpace(errBuf.String()), 400),
-			"stdout", truncate(strings.TrimSpace(string(out)), 400))
+		return "", &CLIError{Err: err, Ctx: ctx.Err(),
+			Stderr: truncate(strings.TrimSpace(errBuf.String()), 400),
+			Stdout: truncate(strings.TrimSpace(string(out)), 400)}
 	}
 	return string(out), nil
+}
+
+// CLIError is a failed run of the `claude` CLI, phrased for the person who
+// asked (N-083). It is the root of the error chain on purpose: a serr wrapper
+// reports its root's text as Error(), so this was "exit status 1" in the
+// browser, the one form of the failure nobody can act on.
+type CLIError struct {
+	Err            error // the exec error (exit status, signal)
+	Ctx            error // the context's error, when it ended the run
+	Stderr, Stdout string
+}
+
+func (e *CLIError) Error() string {
+	switch {
+	case errors.Is(e.Ctx, context.DeadlineExceeded):
+		return "the summarizer took too long and was stopped"
+	case errors.Is(e.Ctx, context.Canceled):
+		return "the summary was cancelled"
+	}
+	detail := firstLine(e.Stderr)
+	if detail == "" {
+		detail = firstLine(e.Stdout)
+	}
+	if detail == "" {
+		return "the summarizer ('claude' CLI) failed (" + e.Err.Error() + ") and said nothing; is it signed in? (claude /status)"
+	}
+	return "the summarizer ('claude' CLI) failed: " + detail
+}
+
+func (e *CLIError) Unwrap() error { return e.Err }
+
+// firstLine is the first non-empty line of s, at most 200 characters.
+func firstLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			return truncate(line, 200)
+		}
+	}
+	return ""
+}
+
+// ErrBadModel refuses a model name that is not one (N-083). The name is
+// passed to the CLI as an argument; one starting with "-" would be read as
+// a flag, and anything else not a model only fails later, less clearly.
+var ErrBadModel = serr.New("unknown model: use haiku, sonnet, opus or a claude-… model id")
+
+// modelIDRe is a full model id ("claude-sonnet-5-5", "claude-3-5-haiku-latest").
+var modelIDRe = regexp.MustCompile(`^claude-[a-z0-9][a-z0-9.-]{0,63}$`)
+
+// ValidModel reports whether model is an alias the CLI knows or a model id.
+func ValidModel(model string) bool {
+	switch model {
+	case "haiku", "sonnet", "opus":
+		return true
+	}
+	return modelIDRe.MatchString(model)
 }
 
 // parseResult turns the CLI's stdout into a Result, or fails loudly.

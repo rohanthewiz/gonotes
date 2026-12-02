@@ -70,13 +70,34 @@
   // after reporting why not. The server's own message is what gets shown: it
   // names what the model said back, or that the CLI is missing, and a generic
   // "summarize failed" would leave the user with nothing to act on.
+  // inFlightIds are the request ids of summaries still running, so leaving
+  // the page can cancel them (N-083): the server cannot tell that a tab has
+  // gone, and the model call ran on for minutes for nobody.
+  const inFlightIds = new Set();
+  window.addEventListener('pagehide', function() {
+    const token = localStorage.getItem('token');
+    inFlightIds.forEach(function(id) {
+      try {
+        fetch('/api/v1/summarize/' + encodeURIComponent(id), {
+          method: 'DELETE',
+          keepalive: true,
+          headers: token ? { 'Authorization': 'Bearer ' + token } : {}
+        });
+      } catch (e) {
+        // Nothing to tell a page that is going away.
+      }
+    });
+  });
+
   async function requestSummary(text) {
     const api = internals();
     if (!api) return null;
+    const requestId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random();
+    inFlightIds.add(requestId);
     try {
       const res = await api.apiRequest('/summarize', {
         method: 'POST',
-        body: JSON.stringify({ text: text })
+        body: JSON.stringify({ text: text, request_id: requestId })
       });
       if (!res || !res.data || !res.data.body) {
         toast('The summarizer returned nothing usable', 'error');
@@ -88,6 +109,8 @@
       // way out, and a second one saying the same thing reads as two failures.
       console.warn('summarize: request failed', err);
       return null;
+    } finally {
+      inFlightIds.delete(requestId);
     }
   }
 

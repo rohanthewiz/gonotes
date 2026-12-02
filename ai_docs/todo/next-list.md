@@ -56,12 +56,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   log size; replace with a per-peer high-water mark or an anti-join before
   the log reaches tens of thousands of rows. Not benchmarked.
 
-- **N-083** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  Summarize failures reach the user as "exit status 1" (the handler returns
-  `err.Error()`, which for a serr is the root error), every request forks a
-  `claude` process for up to 3 minutes with no concurrency cap, closing the
-  tab does not cancel it, and the model name is unrestricted.
-
 - **N-084** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   The follow-up flag does not sync. `is_flagged` has no fragment bit, flag
   toggles record no change, and sync apply keeps the local value, so a note
@@ -179,6 +173,26 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-083** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0108-n082-n083-n087-web-keys-summarize-sync-backoff` — Summarize failures and
+  limits. Done:
+  - **Readable failures:** `summarize.CLIError` is the root of the chain
+    (a serr wrapper reports its root's text), saying the CLI's first line
+    of stderr, else stdout, else "is it signed in?", or that the run took
+    too long or was cancelled.
+  - **At most two at once** per server (`acquireSummarySlot`); a third
+    gets 429 with Retry-After.
+  - **Cancel on leaving:** a request may carry `request_id`;
+    `DELETE /api/v1/summarize/:id` cancels that run's context (rweb gives
+    a handler no disconnect signal). summarize.js sends one, keepalive, on
+    `pagehide` for each summary in flight.
+  - **Model names** are checked (`ValidModel`: haiku, sonnet, opus or a
+    `claude-…` id); anything else, a leading `-` included, is refused
+    before the CLI runs.
+  Tests: summarize package tests (each failure's message, model checks),
+  `web/api/summarize_limits_test.go`; headless check that the request
+  carries an id and `pagehide` cancels it.
 
 - **N-082** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0108-n082-n083-n087-web-keys-summarize-sync-backoff` — Web keyboard and feedback

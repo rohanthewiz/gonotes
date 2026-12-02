@@ -175,3 +175,46 @@ func TestSummarizePassesTheRequestedModel(t *testing.T) {
 		t.Fatalf("model = %q, want sonnet", got)
 	}
 }
+
+// N-083: a failed CLI run reaches the user as a sentence, not "exit status 1";
+// a model name that is not one is refused before anything runs.
+func TestCLIFailuresReadAsSentences(t *testing.T) {
+	stubAvailable(t)
+	exit := errors.New("exit status 1")
+	cases := []struct {
+		err  *CLIError
+		want string
+	}{
+		{&CLIError{Err: exit, Stderr: "\nInvalid API key · Please run /login\nmore"}, "Invalid API key · Please run /login"},
+		{&CLIError{Err: exit, Stdout: "Error: usage limit reached"}, "usage limit reached"},
+		{&CLIError{Err: exit}, "is it signed in"},
+		{&CLIError{Err: errors.New("signal: killed"), Ctx: context.DeadlineExceeded}, "took too long"},
+		{&CLIError{Err: errors.New("signal: killed"), Ctx: context.Canceled}, "cancelled"},
+	}
+	for _, c := range cases {
+		withRunner(t, func(context.Context, string, string) (string, error) { return "", c.err })
+		_, err := Summarize(context.Background(), "some text", "")
+		if err == nil || !strings.Contains(err.Error(), c.want) || strings.TrimSpace(err.Error()) == "exit status 1" {
+			t.Errorf("Error() = %q, want it to contain %q", err, c.want)
+		}
+	}
+}
+
+func TestModelNamesAreChecked(t *testing.T) {
+	stubAvailable(t)
+	ran := false
+	withRunner(t, func(context.Context, string, string) (string, error) { ran = true; return "", nil })
+	for _, bad := range []string{"--dangerously-skip-permissions", "gpt-4", "claude ; rm", "claude-"} {
+		if _, err := Summarize(context.Background(), "text", bad); !errors.Is(err, ErrBadModel) {
+			t.Errorf("model %q: err = %v, want ErrBadModel", bad, err)
+		}
+	}
+	if ran {
+		t.Error("the CLI ran for a refused model")
+	}
+	for _, good := range []string{"haiku", "sonnet", "opus", "claude-sonnet-5-5", "claude-3-5-haiku-latest"} {
+		if !ValidModel(good) {
+			t.Errorf("model %q refused", good)
+		}
+	}
+}
