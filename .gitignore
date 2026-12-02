@@ -1,6 +1,8 @@
 .idea/
 .vscode/
-.zed/
+.ced/
+.cats-todo/
+
 # Claude Code: keep local settings out, but share the project's skills.
 # The rule has to exclude .claude's *contents* rather than the directory
 # itself — git won't re-include a path whose parent directory is excluded,
