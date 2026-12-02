@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -730,6 +731,10 @@ func (sc *SyncClient) runSyncCycle(ctx context.Context) error {
 		return serr.Wrap(err, "push changes failed")
 	}
 
+	// Step 4b: pulled changes parked only because local edits were waiting
+	// can be repaired now that the edits have gone out (advisory, logged).
+	sc.retryPullsParkedForLocalEdits(ctx)
+
 	// Step 5: Verify consistency (advisory — mismatch is logged, not fatal)
 	if err := sc.verifyConsistency(ctx); err != nil {
 		logger.LogErr(err, "consistency verification failed (advisory)")
@@ -1202,8 +1207,11 @@ func (sc *SyncClient) repairPulledChange(ctx context.Context, change SyncChange,
 		return nil
 	}
 	if owed {
+		// Parked with a reason retryPullsParkedForLocalEdits recognises: once
+		// the edits have gone out, the hub's copy holds them, and the repair
+		// is safe again.
 		setSyncAttention(sc.peerID, SyncIssuePull, change.EntityType, change.EntityGUID, change.GUID,
-			reason+"; not repaired from the hub's copy because this item has local edits waiting to sync")
+			reason+"; "+reasonLocalEditsWaiting)
 		return nil
 	}
 
@@ -1222,6 +1230,57 @@ func (sc *SyncClient) repairPulledChange(ctx context.Context, change SyncChange,
 	logger.Info("Repaired an item from the hub's full copy after a pulled change to it would not apply",
 		"entity_type", change.EntityType, "entity_guid", change.EntityGUID, "change_guid", change.GUID)
 	return nil
+}
+
+// reasonLocalEditsWaiting ends the reason of a pulled change parked because
+// the item had local edits waiting to go out (repairPulledChange). It is how
+// retryPullsParkedForLocalEdits tells those apart from items whose repair
+// was tried and failed, which it leaves alone.
+const reasonLocalEditsWaiting = "not repaired from the hub's copy because this item has local edits waiting to sync"
+
+// retryPullsParkedForLocalEdits repairs pulled changes that were parked only
+// because the item had local edits waiting, once those edits have gone out.
+//
+// Parking was right at the time: the hub's copy lacked the local edits, so
+// applying it would have put this copy out of step with what was about to
+// be pushed. After the push the hub's copy holds them, and applying it is
+// the same repair repairPulledChange makes for an item with nothing owed.
+// Without this the item stayed parked until a later hub change to it
+// happened to apply, or someone dismissed it (N-089).
+//
+// It runs after a cycle's push. An item that still owes the hub something
+// (a refused edit being retried, a queued resend) is skipped until it
+// doesn't. A repair that fails re-parks the item with that reason, which no
+// longer ends in reasonLocalEditsWaiting, so it is not tried every cycle.
+func (sc *SyncClient) retryPullsParkedForLocalEdits(ctx context.Context) {
+	parked, err := ListSyncIssues(sc.peerID, SyncIssuePull, SyncIssueAttention)
+	if err != nil {
+		logger.LogErr(err, "failed to read parked pull items")
+		return
+	}
+	for _, is := range parked {
+		if !strings.HasSuffix(is.Reason, reasonLocalEditsWaiting) || ctx.Err() != nil {
+			continue
+		}
+		owed, err := hasUnsentLocalChanges(sc.peerID, is.EntityType, is.EntityGUID)
+		if err != nil || owed {
+			continue
+		}
+		if err := sc.applyHubSnapshot(ctx, is.EntityType, is.EntityGUID); err != nil {
+			if ctx.Err() != nil {
+				return // the clock ran out, not the item: leave it as it was
+			}
+			setSyncAttention(sc.peerID, SyncIssuePull, is.EntityType, is.EntityGUID, is.ChangeGUID,
+				strings.TrimSuffix(is.Reason, reasonLocalEditsWaiting)+
+					"the local edits have since synced, but the hub's full copy could not be applied: "+err.Error())
+			continue
+		}
+		if err := deleteSyncIssue(sc.peerID, SyncIssuePull, is.EntityType, is.EntityGUID); err != nil {
+			logger.LogErr(err, "failed to clear a repaired pull issue")
+		}
+		logger.Info("Repaired an item from the hub's full copy once its local edits had synced",
+			"entity_type", is.EntityType, "entity_guid", is.EntityGUID)
+	}
 }
 
 // applyHubSnapshot fetches the hub's full copy of an item
@@ -1313,6 +1372,25 @@ func (sc *SyncClient) applyChangeWithConflictDetection(change SyncChange) error 
 				Operation:  localChange.Operation,
 				CreatedAt:  localChange.CreatedAt,
 			}
+		}
+	}
+
+	// A queued resend is a local change too: the item's edits were refused,
+	// superseded by a full snapshot that has not gone out yet, so no change
+	// row is left for the lookups above to find. Without this, a pull that
+	// came between the refusal and the resend (a cycle that stopped early)
+	// applied the hub's edit with no comparison at all (N-089). The resend
+	// claims every field, so a local win skips the pulled change whole (see
+	// settleNoteLocalWin, which finds no unsent rows), and a remote win is
+	// carried by the resend, which is built from disk when it is sent.
+	if !hasConflict {
+		local, err := queuedResendAsLocalChange(sc.peerID, change)
+		if err != nil {
+			return serr.Wrap(err, "conflict detection failed for a queued resend")
+		}
+		if local != nil {
+			hasConflict = true
+			localAsSyncChange = *local
 		}
 	}
 

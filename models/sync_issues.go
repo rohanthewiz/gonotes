@@ -399,6 +399,50 @@ func hasUnsentLocalChanges(peerID, entityType, entityGUID string) (bool, error) 
 	return false, nil
 }
 
+// queuedResendAsLocalChange describes a queued resend of the item a pulled
+// change targets as the local side of a conflict, or returns nil when none is
+// queued. The resend stands for the item as it is here, so its authoring time
+// is the note's on disk (categories have none, and lose to the hub unless one
+// side is a delete, as ResolveConflict already does for them), and an item no
+// longer here is a delete, which is what the resend will send.
+func queuedResendAsLocalChange(peerID string, remote SyncChange) (*SyncChange, error) {
+	is, err := getSyncIssue(peerID, SyncIssuePush, remote.EntityType, remote.EntityGUID)
+	if err != nil || is == nil || is.State != SyncIssueResend {
+		return nil, err
+	}
+	// The GUID is what the caller compares the winner against, so it must
+	// never be empty (or equal the remote's): fall back to a made-up one.
+	guid := is.ChangeGUID
+	if guid == "" || guid == remote.GUID {
+		guid = "resend:" + remote.EntityGUID
+	}
+	local := &SyncChange{
+		GUID: guid, EntityType: remote.EntityType, EntityGUID: remote.EntityGUID,
+		Operation: OperationSync, CreatedAt: is.UpdatedAt,
+	}
+	switch remote.EntityType {
+	case "note":
+		note, err := GetNoteByGUID(remote.EntityGUID)
+		if err != nil {
+			return nil, err
+		}
+		if note == nil {
+			local.Operation = OperationDelete
+		} else if note.AuthoredAt.Valid {
+			local.AuthoredAt = note.AuthoredAt.Time
+		}
+	case "category":
+		cat, err := GetCategoryByGUID(remote.EntityGUID)
+		if err != nil {
+			return nil, err
+		}
+		if cat == nil {
+			local.Operation = OperationDelete
+		}
+	}
+	return local, nil
+}
+
 // ----------------------------------------------------------------------------
 // Building a resend
 // ----------------------------------------------------------------------------

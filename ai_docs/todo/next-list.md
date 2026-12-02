@@ -230,18 +230,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   divergence is invisible to it. (The empty-body 401 retry that was listed
   here is fixed; see N-060.)
 
-- **N-089** · raised `2026-1201-1908-n059-sync-retry-resend` · value low
-  Two gaps in N-059's repairs, both where they meet conflict handling
-  (N-063; N-062, the other neighbour, is closed). A pulled change parked because the item had local edits
-  waiting is not retried once those edits are pushed, when the hub's copy
-  could then be applied safely; it stays parked until a later hub change
-  to the item applies or someone dismisses it. And a queued resend is not
-  a "pending local change" to `DetectNoteConflict`, so a pull between a
-  refusal and its resend (only when that cycle stopped early) applies the
-  remote change without the last-writer-wins comparison; the resend then
-  carries the merged state, so the two sides converge, but an older remote
-  edit can win over the refused local one.
-
 ## Validate
 
 Items whose remaining work is purely testing: hand checks in a real terminal
@@ -325,6 +313,23 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-089** · raised `2026-1201-1908-n059-sync-retry-resend` · closed
+  2026-12-01, `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` — Two gaps where N-059's repairs met conflict
+  handling. Done, in `models/sync_client.go` and `models/sync_issues.go`:
+  - **Parked for local edits, retried after the push.** `repairPulledChange`
+    parks with a reason ending in `reasonLocalEditsWaiting`;
+    `retryPullsParkedForLocalEdits` runs after each cycle's push and, for
+    those items only, once nothing is owed for the item, applies the hub's
+    full copy and clears the issue. A failed repair re-parks with its own
+    reason, so it is not retried every cycle.
+  - **A queued resend is a local change** in conflict detection
+    (`queuedResendAsLocalChange`): authored_at from the note on disk, a
+    delete if the item is gone. A local win skips the pulled change whole
+    (the resend claims every field); a remote win is carried by the
+    resend, which is built from disk when sent.
+  Tests: `models/sync_n089_test.go`; the resend test fails without the
+  check (the older remote edit wins, no conflict logged).
 
 - **N-063** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-01, `2026-1201-2338-n064-n065-n063-sync-ownership` — Conflict detection counted local changes the
