@@ -2524,6 +2524,20 @@ mark.note-search-hit-current {
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
   animation: slideIn 0.3s ease;
+  /* A long message wraps inside the toast rather than running off the right
+     edge (N-082). */
+  max-width: min(480px, calc(100vw - 2 * var(--spacing-xl)));
+}
+
+.toast > span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* A focused list row, for keyboard navigation (N-082). */
+.note-row:focus-visible {
+  outline: 2px solid var(--primary, currentColor);
+  outline-offset: -2px;
 }
 
 @keyframes slideIn {

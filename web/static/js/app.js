@@ -607,7 +607,7 @@
     // the refusal, and the form keeps the user's text either way.
     clearInterval(held.timer);
     lease = null;
-    showToast(`Your hold on this note was taken over — ${result.message}. Saving will be refused until they finish.`, 'warning');
+    showToast(`Your hold on this note was taken over — ${result.message}. Saving will be refused until they finish.`, 'warning', { persist: true });
   }
 
   // releaseLease gives the lease back. Safe to call with no lease held, so
@@ -1658,6 +1658,12 @@
 
   window.app.saveNote = async function(event) {
     event.preventDefault();
+    // One save at a time. The button is disabled while one is in flight, but
+    // Ctrl/Cmd+S and Enter dispatch the form's submit directly, and a quick
+    // double press sent two (N-082). The stale-write retry below re-enables
+    // the button before calling back in, so it still gets through.
+    const inFlight = document.getElementById('btn-save');
+    if (inFlight && inFlight.disabled) return false;
 
     // If the optional Monaco editor is active, flush its content into the
     // hidden textarea so the FormData read below sees the latest body
@@ -2201,6 +2207,17 @@
   function installSanitizeHooks() {
     if (sanitizeHooksInstalled || typeof DOMPurify === 'undefined') return;
     sanitizeHooksInstalled = true;
+    // A link to another site opens in a new tab (N-082): in the same tab it
+    // replaced the app, an open edit with it. Note links (data-note-guid,
+    // href "#") and in-page anchors are left alone.
+    DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+      if (node.tagName !== 'A') return;
+      const href = node.getAttribute('href') || '';
+      if (/^(https?:)?\/\//i.test(href) || /^mailto:/i.test(href)) {
+        node.setAttribute('target', '_blank');
+        node.setAttribute('rel', 'noopener noreferrer');
+      }
+    });
     DOMPurify.addHook('uponSanitizeElement', (node, data) => {
       if (data.tagName !== 'input') return;
       if ((node.getAttribute('type') || '').toLowerCase() !== 'checkbox') {
@@ -2335,6 +2352,35 @@
     container.appendChild(fragment);
   }
 
+  // rowKeydown: Enter or Space on a focused row opens that note.
+  function rowKeydown(e) {
+    if (e.target !== e.currentTarget) return; // a key on the row's own buttons
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      window.app.selectNote(Number(e.currentTarget.dataset.id));
+    }
+  }
+
+  // moveRowFocus moves keyboard focus one row along the list (dir 1 or -1)
+  // and shows that note, as a click would. From outside the list it lands on
+  // the selected row, or the first. Reports whether it moved.
+  function moveRowFocus(dir, from) {
+    const rows = [...document.querySelectorAll('#note-list .note-row')];
+    if (rows.length === 0) return false;
+    const current = from && from.closest ? from.closest('.note-row') : null;
+    let target;
+    if (current && rows.includes(current)) {
+      target = rows[rows.indexOf(current) + dir];
+    } else {
+      target = document.querySelector('#note-list .note-row.selected') || rows[0];
+    }
+    if (!target) return false;
+    target.focus();
+    target.scrollIntoView({ block: 'nearest' });
+    window.app.selectNote(Number(target.dataset.id));
+    return true;
+  }
+
   // Render bookkeeping for the two optimizations above.
   let rowCache = new Map();   // note id → { sig, row } from the last render
   let lastRenderedCount = 0;  // length of the list the last render drew
@@ -2359,6 +2405,11 @@
     row.className = 'note-row' + (state.currentNote?.id === note.id ? ' selected' : '');
     row.dataset.id = note.id;
     row.onclick = () => window.app.selectNote(note.id);
+    // Focusable, so the list can be walked from the keyboard (N-082).
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-label', note.title || 'Untitled note');
+    row.addEventListener('keydown', rowKeydown);
 
     const checkbox = document.createElement('input');
     checkbox.type = 'checkbox';
@@ -4023,7 +4074,13 @@
   // Toast Notifications
   // ============================================
 
-  function showToast(message, type = 'info') {
+  // How long a toast stays, by kind (N-082). Everything vanished after 3s,
+  // a warning about a lost lease included; an error or warning now stays
+  // long enough to read, hovering holds any toast, and { persist: true }
+  // keeps one until it is closed.
+  const TOAST_MS = { success: 3000, info: 4000, warning: 10000, error: 10000 };
+
+  function showToast(message, type = 'info', opts = {}) {
     const container = document.getElementById('toast-container');
     if (!container) return;
 
@@ -4039,11 +4096,17 @@
     close.addEventListener('click', () => toast.remove());
     toast.append(text, close);
     container.appendChild(toast);
+    if (opts.persist) return;
 
-    setTimeout(() => {
+    let timer = null;
+    const dismiss = () => {
       toast.style.animation = 'slideOut 0.3s ease forwards';
       setTimeout(() => toast.remove(), 300);
-    }, 3000);
+    };
+    const arm = () => { timer = setTimeout(dismiss, TOAST_MS[type] || 4000); };
+    toast.addEventListener('mouseenter', () => clearTimeout(timer));
+    toast.addEventListener('mouseleave', arm);
+    arm();
   }
 
   // ============================================
@@ -4103,6 +4166,26 @@
       return;
     }
 
+    // Ctrl/Cmd+S saves whenever the form is open, wherever focus is: it
+    // only worked from inside an input, so with focus on a button or a
+    // category chip it opened the browser's "Save page" instead (N-082).
+    if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S') && state.isEditing) {
+      e.preventDefault();
+      document.getElementById('edit-form').dispatchEvent(new Event('submit', { cancelable: true }));
+      return;
+    }
+
+    // Arrow keys move through the list (N-082): from a focused row to the
+    // next or previous, or, from nowhere in particular, onto the selected
+    // row. Enter on a focused row opens it (rowKeydown).
+    // Only from the list itself or from nowhere in particular (the page):
+    // elsewhere, in the preview say, the arrows keep scrolling.
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.altKey && !e.ctrlKey && !e.metaKey &&
+        (e.target === document.body || (e.target.closest && e.target.closest('#note-list')))) {
+      if (moveRowFocus(e.key === 'ArrowDown' ? 1 : -1, e.target)) e.preventDefault();
+      return;
+    }
+
     // Don't trigger shortcuts when typing in inputs
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
       // Escape cancels the edit only from the edit form's own fields. Other
@@ -4114,11 +4197,6 @@
       if (e.key === 'Escape' && state.isEditing && !e.defaultPrevented &&
           e.target.closest('#edit-form')) {
         window.app.cancelEdit();
-      }
-      // Allow Ctrl+S to save
-      if ((e.ctrlKey || e.metaKey) && e.key === 's' && state.isEditing) {
-        e.preventDefault();
-        document.getElementById('edit-form').dispatchEvent(new Event('submit'));
       }
       return;
     }

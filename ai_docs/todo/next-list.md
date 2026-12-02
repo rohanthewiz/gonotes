@@ -56,14 +56,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   log size; replace with a per-peer high-water mark or an anti-join before
   the log reaches tens of thousands of rows. Not benchmarked.
 
-- **N-082** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  Web keyboard and feedback gaps: list rows are not focusable and have no
-  arrow navigation; every toast, including the lease-lost warning, vanishes
-  after 3s; Ctrl/Cmd+S works only with focus in an input and can send
-  concurrent saves; links in a rendered note open in the same tab and
-  replace the app. A long toast does not wrap and runs off the right edge
-  (seen with N-086's loopback warning).
-
 - **N-083** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Summarize failures reach the user as "exit status 1" (the handler returns
   `err.Error()`, which for a serr is the root error), every request forks a
@@ -187,6 +179,23 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-082** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0108-n082-n083-n087-web-keys-summarize-sync-backoff` — Web keyboard and feedback
+  gaps. Done, in `web/static/js/app.js` and `app.css`:
+  - **List keyboard:** rows are focusable (`tabIndex`, role button);
+    ArrowDown/Up from the list or the page move focus and show the note
+    (`moveRowFocus`), Enter/Space open the focused row; a focus ring.
+  - **Toasts** last by kind (success 3s, info 4s, warning and error 10s),
+    hovering holds them, `{ persist: true }` keeps one until closed (the
+    lease-taken warning), and long text wraps within the window.
+  - **Ctrl/Cmd+S** saves from anywhere while the form is open, and a
+    second press while a save is in flight is ignored.
+  - **Links** to other sites in a rendered note get `target=_blank` and
+    `rel=noopener noreferrer` (DOMPurify `afterSanitizeAttributes`); note
+    links and in-page anchors are left alone.
+  Headless Chrome over CDP (10 checks); the N-073, N-077 and N-068 checks
+  re-run green.
 
 - **N-080** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0103-n075-n081-n080-tui-costs-help-reliability` — Smaller TUI reliability items.
