@@ -48,12 +48,6 @@ then performance, then usability.
 Unless an item says "confirmed", its premise was established by reading the
 code and has not been reproduced at runtime; re-check it when picking it up.
 
-- **N-084** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  The follow-up flag does not sync. `is_flagged` has no fragment bit, flag
-  toggles record no change, and sync apply keeps the local value, so a note
-  flagged on one device is unflagged on the others. Changing that touches
-  the wire format (and the mobile app), so it needs a decision, not a patch.
-
 ## Validate
 
 Items whose remaining work is purely testing: hand checks in a real terminal
@@ -160,6 +154,33 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-084** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0246-n084-flag-sync` — The follow-up flag did not sync. Decided
+  (with the user): a new fragment bit, and a one-time backfill of flags
+  already set. Done: `FragmentIsFlagged` = 0x02 with a nullable
+  `note_fragments.is_flagged`. A toggle records a flag-only update in the
+  write's transaction (`ToggleNoteFlag`, now version-guarded with retry).
+  Creates, relays, compaction (`allNoteFragmentBits`), the hub's snapshot
+  and resends all carry the flag; a synced privacy flip keeps it. Built to
+  be harmless across versions: not in `wholeNoteFieldBits`; a bit with no
+  value (an older hub's relay) is cleared in `noteFragmentFromOutput`; a
+  flag-only apply writes only `is_flagged` and the version, not
+  `authored_at`/`updated_at`; the content checksum leaves the flag out.
+  The hub must be upgraded first, since an older hub drops flag-only changes.
+  Backfill (`sync_flag_backfill.go`): the open that adds the column records
+  one "flagged" change per live flagged note, in that database, under its
+  owner. Devices end with the union of the flags. Known edge, shared with
+  filing: a toggle does not move `authored_at`, so an unsent toggle that
+  meets a hub snapshot claiming the flag at the same authoring time loses
+  the tie. Tests: `models/sync_flag_n084_test.go` (toggle shape, two
+  machines through JSON both ways, older-peer shapes, privacy flip,
+  compaction and snapshot, backfill once and never again, conflict with an
+  unsent toggle). Run for real: a new hub plus two spokes, one starting on
+  the pre-change binary with a flag set, then upgraded. The backfill
+  reached the other spoke, toggles went both ways, and a restart recorded
+  nothing more. The phone side is gonotes_mobile N-005, done in the same
+  session; its real-hub e2e passes against this hub.
 
 - **N-092** · raised `2026-1201-2355-n089-n066-n069-sync-atomic-shutdown` · closed
   2026-12-02, `2026-1202-0218-n092-rename-tx` — What N-066 left non-atomic. The
