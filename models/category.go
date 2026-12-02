@@ -252,6 +252,27 @@ func UpdateCategory(id int64, input CategoryInput, userGUID string) (*Category, 
 		return nil, err
 	}
 
+	// The update and its change record commit together (N-066).
+	var category *Category
+	err = pubDB.Tx(func(tx *dbEngine) error {
+		var err error
+		category, err = updateCategoryOn(tx, *existing, input)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return category, nil
+}
+
+// updateCategoryOn writes input over existing through tx (an open public
+// transaction) and records the sync change, returning the category as it now
+// stands. Ownership and the required name are the caller's to check.
+//
+// Split out of UpdateCategory so a caller with more to write in the same
+// public transaction can include the definition: RenameSubcategory commits
+// the public notes' links and the renamed definition together.
+func updateCategoryOn(tx *dbEngine, existing Category, input CategoryInput) (*Category, error) {
 	var subcatsJSON sql.NullString
 	if len(input.Subcategories) > 0 {
 		jsonBytes, err := json.Marshal(input.Subcategories)
@@ -266,23 +287,19 @@ func UpdateCategory(id int64, input CategoryInput, userGUID string) (*Category, 
 		description = sql.NullString{String: *input.Description, Valid: true}
 	}
 
-	// Separate UPDATE + SELECT (kept from the DuckDB era for parity).
+	// Separate UPDATE + SELECT (kept from the DuckDB era for parity). The
+	// re-read goes through tx so it sees the update before the commit.
 	updateQuery := `UPDATE categories
 		SET name = ?, description = ?, subcategories = ?, updated_at = CURRENT_TIMESTAMP
 		WHERE id = ?`
-	// The update and its change record commit together (N-066). The re-read
-	// goes through tx so it sees the update before the commit.
+	if _, err := tx.Exec(updateQuery, input.Name, description, subcatsJSON, existing.ID); err != nil {
+		return nil, serr.Wrap(err, "failed to update category")
+	}
 	var category Category
-	err = pubDB.Tx(func(tx *dbEngine) error {
-		if _, err := tx.Exec(updateQuery, input.Name, description, subcatsJSON, id); err != nil {
-			return serr.Wrap(err, "failed to update category")
-		}
-		if err := scanCategory(tx.QueryRow(`SELECT `+categoryCols+` FROM categories WHERE id = ?`, id), &category); err != nil {
-			return serr.Wrap(err, "failed to retrieve updated category")
-		}
-		return recordCategoryUpdateChange(tx, *existing, category, input)
-	})
-	if err != nil {
+	if err := scanCategory(tx.QueryRow(`SELECT `+categoryCols+` FROM categories WHERE id = ?`, existing.ID), &category); err != nil {
+		return nil, serr.Wrap(err, "failed to retrieve updated category")
+	}
+	if err := recordCategoryUpdateChange(tx, existing, category, input); err != nil {
 		return nil, err
 	}
 	return &category, nil
@@ -470,7 +487,7 @@ type NoteCategoryAssignment struct {
 //     recorded, and only when something changed. A plain re-save then adds
 //     nothing to the change log, and a ten-category edit adds one entry rather
 //     than ten. The mapping fragment is a full snapshot of the note's links
-//     (see recordNoteCategoryMappingChange), so one record carries the whole
+//     (see recordNoteCategoryMappingChangeOn), so one record carries the whole
 //     result.
 //   - A category listed twice is merged, and the later entry's selection wins.
 //     That is simpler than a 400 for a request whose meaning is unambiguous.

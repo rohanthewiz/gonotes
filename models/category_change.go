@@ -14,7 +14,7 @@ import (
 // (category_changes / category_fragments / category_change_sync_peers)
 // lives in the public database — no fan-out needed here.
 //
-// The one exception is recordNoteCategoryMappingChange: a note's category
+// The one exception is recordNoteCategoryMappingChangeOn: a note's category
 // links changing is recorded as a NOTE change, which must land in the
 // note's own database, and it resolves category GUIDs against the public
 // catalog.
@@ -346,7 +346,7 @@ type NoteCategoryMappingSnapshot struct {
 // to its GUID and the link's own subcategory selection carried along.
 //
 // Extracted so the two writers of a categories fragment produce byte-identical
-// content — recordNoteCategoryMappingChange when a link changes, and the
+// content — recordNoteCategoryMappingChangeOn when a link changes, and the
 // compactor when it rebuilds a note's pending changes into one snapshot. A
 // second, subtly different serializer here would show up as a phantom category
 // diff on the hub.
@@ -392,27 +392,16 @@ func noteCategoryMappingsJSONOn(en *dbEngine, noteID int64) (string, error) {
 	return string(mappingsJSON), nil
 }
 
-// recordNoteCategoryMappingChange snapshots a note's full category state and
-// records it as a NOTE change in the note's own database. Category ids in
+// recordNoteCategoryMappingChangeOn snapshots a note's full category state
+// and records it as a NOTE change in the note's own database. Category ids in
 // the link rows are resolved to GUIDs against the public catalog so the
-// snapshot is portable across machines. Non-blocking: for callers that are
-// not in a transaction with the link write (see
-// recordNoteCategoryMappingChangeOn for those that are).
-func recordNoteCategoryMappingChange(noteID int64) {
-	en := engineForNoteID(noteID)
-	if en == nil {
-		logger.Warn("recordNoteCategoryMappingChange: note not found", "note_id", noteID)
-		return
-	}
-	if err := recordNoteCategoryMappingChangeOn(en, noteID); err != nil {
-		logger.LogErr(err, "failed to record category mapping change", "note_id", noteID)
-	}
-}
-
-// recordNoteCategoryMappingChangeOn records the mapping change through en,
-// normally the transaction that changed the links, so the two commit
-// together (N-066); reading the links through it is what makes the snapshot
-// include that change.
+// snapshot is portable across machines.
+//
+// en is the transaction that changed the links, so the two commit together
+// (N-066); reading the links through it is what makes the snapshot include
+// that change. Every caller is in one. The non-blocking form that recorded
+// after the links had committed, and only logged a failure, went with the
+// last caller outside a transaction, the subcategory rename (N-092).
 func recordNoteCategoryMappingChangeOn(en *dbEngine, noteID int64) error {
 	var noteGUID string
 	var owner sql.NullString

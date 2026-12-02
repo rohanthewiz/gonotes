@@ -131,9 +131,10 @@ func TestRenameSubcategoryRefusals(t *testing.T) {
 }
 
 // A rename that would touch a note open in an edit form is refused before
-// anything is written. The lock is on the PRIVATE note, and the private
-// database is rewritten second. So the public note staying unchanged shows
-// that the gate runs before the first write, not between databases.
+// anything is written. The lock is on the PUBLIC note, and the public
+// database is rewritten second (private commits first). So the private note
+// staying unchanged shows that the gate runs before the first write, not
+// between databases.
 func TestRenameSubcategoryRefusedWhileNoteLocked(t *testing.T) {
 	cleanup := setupNoteChangeTestDB(t)
 	defer cleanup()
@@ -166,7 +167,7 @@ func TestRenameSubcategoryRefusedWhileNoteLocked(t *testing.T) {
 		models.LockHolder{SessionID: "s-ops", Label: "pane w2:p1"}, false); err != nil {
 		t.Fatalf("lock bystander: %v", err)
 	}
-	lock, err := models.AcquireNoteLock(priv, ncTestUserGUID,
+	lock, err := models.AcquireNoteLock(pub, ncTestUserGUID,
 		models.LockHolder{SessionID: "s-form", Label: "pane w1:p3"}, false)
 	if err != nil {
 		t.Fatalf("lock: %v", err)
@@ -182,8 +183,8 @@ func TestRenameSubcategoryRefusedWhileNoteLocked(t *testing.T) {
 	if n != 0 {
 		t.Errorf("refused rename reports %d notes changed, want 0", n)
 	}
-	if len(locked.Locks) != 1 || locked.Locks[0].NoteID != priv {
-		t.Errorf("blocking leases = %+v, want only note %d", locked.Locks, priv)
+	if len(locked.Locks) != 1 || locked.Locks[0].NoteID != pub {
+		t.Errorf("blocking leases = %+v, want only note %d", locked.Locks, pub)
 	}
 	if !strings.Contains(err.Error(), "pane w1:p3") {
 		t.Errorf("refusal %q doesn't say who holds the note", err.Error())
@@ -212,7 +213,7 @@ func TestRenameSubcategoryRefusedWhileNoteLocked(t *testing.T) {
 	}
 
 	// Once the form lets go, the same rename goes through.
-	models.ReleaseNoteLock(priv, lock.Token)
+	models.ReleaseNoteLock(pub, lock.Token)
 	if _, n, err := models.RenameSubcategory(cat.ID, "api", "http", ncTestUserGUID); err != nil || n != 2 {
 		t.Fatalf("rename after release = %d notes, %v; want 2, nil", n, err)
 	}

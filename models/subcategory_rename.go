@@ -25,17 +25,30 @@ import (
 // name leaves the definition, and every note filed under it is filed under
 // the existing one instead (once, even if it already had both).
 //
-// ORDER, since there is no transaction across the two databases:
+// TRANSACTIONS AND ORDER. One transaction per database, since bytdb has none
+// across the two (N-092):
 //
-//  1. the links (each note in its own database), then
-//  2. the definition.
+//	privDB.Tx ─ private notes' links + one mapping change each ── commit 1
+//	pubDB.Tx  ─ public notes' links  + one mapping change each ─┐
+//	            the definition       + its category change     ─┴ commit 2
 //
-// A failure in between leaves notes filed under a name the definition doesn't
-// list yet. The note form merges unknown selections back into the definition
-// on its next save, so that state is visible and self-healing. The opposite
-// order would leave notes filed under a name no UI offers any more. The
-// operation is also safe to re-run: links already rewritten have nothing to
-// match, and the definition step is a plain replacement.
+// Within a database the rewrite is all or nothing: a failure part-way used to
+// leave some notes renamed, and any whose mapping change failed to record
+// renamed here but never on sync peers. The definition lives in the public
+// database, so it commits with the public links.
+//
+// The private commit goes first. A failure between the two leaves private
+// notes filed under a name the definition doesn't list yet. The note form
+// merges unknown selections back into the definition on its next save, so
+// that state is visible and self-healing. The opposite order would leave
+// private notes filed under a name no UI offers any more. The operation is
+// also safe to re-run: links already rewritten have nothing to match, and the
+// definition step is a plain replacement.
+//
+// Each transaction re-reads what it rewrites (the links, and the definition)
+// under the database's writer lock, which bytdb holds from BEGIN to COMMIT.
+// Rewriting from the selections read before the lock gate would put back an
+// edit committed in between, such as a subcategory removed from a note.
 //
 // LOCKS. Before anything is written, every note the rename would touch is
 // checked against the lock registry (AuthorizeBulkNoteWrite). If any note is
@@ -48,7 +61,10 @@ import (
 //
 // Each rewritten link records one note mapping change, and the definition
 // update records one category change, so both reach sync peers as ordinary
-// edits.
+// edits. A soft-deleted note's link is rewritten too, so nothing is left
+// filed under the old name, but it records no change and is not counted: its
+// delete has already gone out, and a mapping change for a note peers have
+// deleted would only fail there.
 //
 // The new name may not contain "/" or ",": those separate subcategories and
 // categories in the single-line notation both UIs accept ("Work/backend,
@@ -73,19 +89,17 @@ func RenameSubcategory(categoryID int64, from, to, userGUID string) (*Category, 
 		return nil, 0, serr.New("subcategory not found")
 	}
 
-	// Phase 1: find every link to rewrite, in both databases, without writing
-	// anything. The lock gate needs the complete list before the first write.
-	// Checking one database and writing it before reading the other would let
-	// a lease in the second refuse a rename that had already half landed.
-	engines := []*dbEngine{pubDB, privDB}
-	hits := make([][]subcategoryLink, len(engines))
+	// Phase 1: find every note the rename would touch, in both databases,
+	// without writing anything. The lock gate needs the complete list before
+	// the first write. Checking one database and writing it before reading
+	// the other would let a lease in the second refuse a rename that had
+	// already half landed.
 	var noteIDs []int64
-	for i, en := range engines {
+	for _, en := range []*dbEngine{pubDB, privDB} {
 		found, err := findSubcategoryLinks(en, categoryID, from)
 		if err != nil {
 			return nil, 0, err
 		}
-		hits[i] = found
 		for _, h := range found {
 			noteIDs = append(noteIDs, h.noteID)
 		}
@@ -96,26 +110,46 @@ func RenameSubcategory(categoryID int64, from, to, userGUID string) (*Category, 
 		return nil, 0, err
 	}
 
-	// Phase 3: the writes.
-	notesChanged := 0
-	for i, en := range engines {
-		n, err := rewriteSubcategoryLinks(en, hits[i], categoryID, from, to)
-		notesChanged += n
-		if err != nil {
-			return nil, notesChanged, err
-		}
+	// Phase 3: the writes, private then public (see TRANSACTIONS AND ORDER).
+	privChanged := 0
+	if err := privDB.Tx(func(tx *dbEngine) error {
+		var err error
+		privChanged, err = rewriteSubcategoryLinks(tx, categoryID, from, to)
+		return err
+	}); err != nil {
+		return nil, 0, err
 	}
 
-	input := CategoryInput{Name: cat.Name, Subcategories: renameInList(defined, from, to)}
-	if cat.Description.Valid {
-		desc := cat.Description.String
-		input.Description = &desc
-	}
-	updated, err := UpdateCategory(categoryID, input, userGUID)
+	var updated *Category
+	pubChanged := 0
+	err = pubDB.Tx(func(tx *dbEngine) error {
+		var err error
+		if pubChanged, err = rewriteSubcategoryLinks(tx, categoryID, from, to); err != nil {
+			return err
+		}
+		// The definition as it stands under the lock, not as read above, so
+		// an edit to it in between (a subcategory added) is kept. The id was
+		// checked against the owner above; a category deleted since then
+		// fails the read and rolls back the public half.
+		var current Category
+		if err := scanCategory(tx.QueryRow(`SELECT `+categoryCols+` FROM categories WHERE id = ?`, categoryID), &current); err != nil {
+			return serr.Wrap(err, "failed to re-read the category definition")
+		}
+		input := CategoryInput{Name: current.Name, Subcategories: renameInList(current.SubcategoryList(), from, to)}
+		if current.Description.Valid {
+			desc := current.Description.String
+			input.Description = &desc
+		}
+		updated, err = updateCategoryOn(tx, current, input)
+		return err
+	})
 	if err != nil {
-		return nil, notesChanged, serr.Wrap(err, "notes were renamed but the category definition was not")
+		if privChanged > 0 {
+			return nil, privChanged, serr.Wrap(err, "private notes were renamed, but public notes and the category definition were not")
+		}
+		return nil, 0, err
 	}
-	return updated, notesChanged, nil
+	return updated, privChanged + pubChanged, nil
 }
 
 // subcategoryLink is one note's link to the category being renamed, with the
@@ -126,7 +160,8 @@ type subcategoryLink struct {
 }
 
 // findSubcategoryLinks returns one database's links of a category whose
-// selection names `from`. It only reads.
+// selection names `from`. It only reads, through en: the plain engine for the
+// lock gate's list, or an open transaction for the rewrite.
 //
 // All the category's links are read and filtered in Go rather than matched
 // with a LIKE on the JSON text: a substring match on "api" would also hit
@@ -165,20 +200,43 @@ func findSubcategoryLinks(en *dbEngine, categoryID int64, from string) ([]subcat
 	return hits, nil
 }
 
-// rewriteSubcategoryLinks writes the renamed selection for each link found by
-// findSubcategoryLinks, returning how many notes changed.
-func rewriteSubcategoryLinks(en *dbEngine, hits []subcategoryLink, categoryID int64, from, to string) (int, error) {
+// rewriteSubcategoryLinks renames `from` to `to` in every link of the category
+// in tx's database, recording one mapping change per live note in the same
+// transaction, and returns how many live notes changed.
+//
+// tx must be an open transaction (dbEngine.Tx): the links are read through it,
+// so the rewrite starts from what is committed under the writer lock, and any
+// error from here rolls back every link and change row this call wrote.
+func rewriteSubcategoryLinks(tx *dbEngine, categoryID int64, from, to string) (int, error) {
+	hits, err := findSubcategoryLinks(tx, categoryID, from)
+	if err != nil {
+		return 0, err
+	}
 	changed := 0
 	for _, h := range hits {
+		noteID := strconv.FormatInt(h.noteID, 10)
 		col, err := subcategoriesColumn(renameInList(h.subs, from, to))
 		if err != nil {
-			return changed, err
+			return 0, err
 		}
-		if _, err := en.Exec(`UPDATE note_categories SET subcategories = ?
+		if _, err := tx.Exec(`UPDATE note_categories SET subcategories = ?
 			WHERE note_id = ? AND category_id = ?`, col, h.noteID, categoryID); err != nil {
-			return changed, serr.Wrap(err, "failed to rewrite note category link", "note_id", strconv.FormatInt(h.noteID, 10))
+			return 0, serr.Wrap(err, "failed to rewrite note category link", "note_id", noteID)
 		}
-		recordNoteCategoryMappingChange(h.noteID)
+
+		// A soft-deleted note keeps its links but takes no change row (see
+		// RenameSubcategory). recordNoteCategoryMappingChangeOn would fail on
+		// it, and inside the transaction that would undo the whole rename.
+		var live int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM notes WHERE id = ? AND deleted_at IS NULL`, h.noteID).Scan(&live); err != nil {
+			return 0, serr.Wrap(err, "failed to check whether a renamed note is deleted", "note_id", noteID)
+		}
+		if live == 0 {
+			continue
+		}
+		if err := recordNoteCategoryMappingChangeOn(tx, h.noteID); err != nil {
+			return 0, serr.Wrap(err, "failed to record a renamed note's category change", "note_id", noteID)
+		}
 		changed++
 	}
 	return changed, nil

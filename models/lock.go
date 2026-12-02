@@ -537,9 +537,9 @@ func AuthorizeNoteWrite(noteID int64, token string) error {
 // would be wrong here.
 //
 // Callers check every target BEFORE the first write. Bulk operations here
-// have no transaction to roll back, and refusing up front means a blocked
-// rename leaves every note as it was, instead of leaving some renamed and
-// others not.
+// span both databases, and no transaction covers both (a rename commits
+// one per database), so refusing up front means a blocked rename leaves
+// every note as it was, instead of leaving some renamed and others not.
 //
 // The check covers this instant and nothing later. A lease taken after it
 // returns, during the writes, is not seen. Closing that window would mean
