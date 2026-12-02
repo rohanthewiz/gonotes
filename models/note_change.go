@@ -271,6 +271,42 @@ func MarkChangeSyncedToPeer(noteChangeID int64, peerID string) error {
 	return nil
 }
 
+// unsentNoteChanges is the FROM/WHERE head of every "note changes not yet
+// sent to a peer" query. It binds ONE parameter, the peer id, and it binds
+// it first: the peer sits in the join's ON clause, ahead of anything the
+// caller appends. Callers continue with ` AND …` conditions on nc.
+//
+//	SELECT nc.… FROM note_changes nc
+//	LEFT JOIN note_change_sync_peers sp
+//	       ON sp.note_change_id = nc.id AND sp.peer_id = ?   <- peer (arg 1)
+//	WHERE sp.note_change_id IS NULL                          <- no mark = unsent
+//	  AND …                                                  <- caller's args
+//
+// WHY AN ANTI-JOIN AND NOT `nc.id NOT IN (SELECT note_change_id …)` (N-074).
+// bytdb runs that uncorrelated subquery once per statement, but then tests
+// every outer row by walking the materialised list of marked ids, so the
+// query cost was changes × marks-for-the-peer, and both grow together.
+// Measured on one database: 16,000 changes with all but 10 marked took 1.0s
+// with NOT IN (4,000 took 67ms, so it was growing with the square) against
+// 19ms for this join. The join is one point get per change on the
+// sync-peers primary key (note_change_id, peer_id); EXPLAIN shows
+// `Nested Loop Left Join -> Point Get on note_change_sync_peers sp`.
+//
+// Same answer as NOT IN: the primary key makes a match unique, so the join
+// never repeats a change, and note_change_id is NOT NULL, so NOT IN's
+// NULL-in-the-list trap cannot arise.
+//
+// A per-peer high-water mark ("everything above id N is unsent") would be
+// cheaper still, but marks are not contiguous, so it would lose changes: a
+// push marks only what the hub took and holds a refused change unmarked
+// behind newer marked ones; a change applied from a peer is marked to that
+// peer at once (MarkChangeGUIDSyncedToPeer) while older local changes wait;
+// and compaction re-marks rewritten rows under new ids.
+const unsentNoteChanges = `
+	FROM note_changes nc
+	LEFT JOIN note_change_sync_peers sp ON sp.note_change_id = nc.id AND sp.peer_id = ?
+	WHERE sp.note_change_id IS NULL`
+
 // scanNoteChange reads one note_changes row into c.
 func scanNoteChange(s scanner, c *NoteChange) error {
 	return s.Scan(
@@ -289,30 +325,17 @@ func scanNoteChange(s scanner, c *NoteChange) error {
 // the note from that fragment alone (N-065). Every row records its owner
 // since N-064, and backfillChangeOwners fills in rows from before that.
 func GetUnsentChangesForPeer(peerID string, userGUID string, limit int) ([]NoteChange, error) {
+	// The peer binds first (it sits in unsentNoteChanges' join), then the
+	// optional owner filter, then the limit.
 	build := func() (string, []any) {
-		if userGUID != "" {
-			q := `
-				SELECT nc.id, nc.guid, nc.note_guid, nc.operation, nc.note_fragment_id, nc.change_user, nc.created_at
-				FROM note_changes nc
-				WHERE nc.change_user = ? AND nc.id NOT IN (
-					SELECT note_change_id FROM note_change_sync_peers WHERE peer_id = ?
-				)
-				ORDER BY nc.created_at ASC, nc.id ASC`
-			args := []any{userGUID, peerID}
-			if limit > 0 {
-				q += " LIMIT ?"
-				args = append(args, limit)
-			}
-			return q, args
-		}
-		q := `
-			SELECT nc.id, nc.guid, nc.note_guid, nc.operation, nc.note_fragment_id, nc.change_user, nc.created_at
-			FROM note_changes nc
-			WHERE nc.id NOT IN (
-				SELECT note_change_id FROM note_change_sync_peers WHERE peer_id = ?
-			)
-			ORDER BY nc.created_at ASC, nc.id ASC`
+		q := `SELECT nc.id, nc.guid, nc.note_guid, nc.operation, nc.note_fragment_id, nc.change_user, nc.created_at` +
+			unsentNoteChanges
 		args := []any{peerID}
+		if userGUID != "" {
+			q += ` AND nc.change_user = ?`
+			args = append(args, userGUID)
+		}
+		q += ` ORDER BY nc.created_at ASC, nc.id ASC`
 		if limit > 0 {
 			q += " LIMIT ?"
 			args = append(args, limit)

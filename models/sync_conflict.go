@@ -211,16 +211,17 @@ func InsertSyncConflict(entityType, entityGUID string, local, remote SyncChange,
 // has cannot conflict with one the hub sends: the hub applied it first.
 // An empty peerID keeps the unfiltered reading.
 func GetPendingNoteChanges(peerID, entityGUID string) ([]NoteChange, error) {
+	// Anti-join head (N-074, see unsentNoteChanges), so the peer binds
+	// first. The note_guid filter keeps the outer side to this note's rows;
+	// under NOT IN every call still materialised all of the peer's marks.
 	query := `
-		SELECT id, guid, note_guid, operation, note_fragment_id, change_user, created_at
-		FROM note_changes
-		WHERE note_guid = ? AND operation != ? AND id NOT IN (
-			SELECT note_change_id FROM note_change_sync_peers WHERE peer_id = ?
-		)
-		ORDER BY created_at ASC
+		SELECT nc.id, nc.guid, nc.note_guid, nc.operation, nc.note_fragment_id, nc.change_user, nc.created_at` +
+		unsentNoteChanges + `
+		AND nc.note_guid = ? AND nc.operation != ?
+		ORDER BY nc.created_at ASC
 	`
 	changes, err := queryBothNotes(func(en *dbEngine) ([]NoteChange, error) {
-		rows, err := en.Query(query, entityGUID, OperationSync, peerID)
+		rows, err := en.Query(query, peerID, entityGUID, OperationSync)
 		if err != nil {
 			return nil, serr.Wrap(err, "failed to query pending note changes")
 		}
@@ -246,15 +247,14 @@ func GetPendingNoteChanges(peerID, entityGUID string) ([]NoteChange, error) {
 // (public database) not yet pushed to peerID, oldest first. See
 // GetPendingNoteChanges for why the filter matters.
 func GetPendingCategoryChanges(peerID, entityGUID string) ([]CategoryChange, error) {
+	// Anti-join head (N-074, see unsentCategoryChanges): the peer binds first.
 	query := `
-		SELECT id, guid, category_guid, operation, category_fragment_id, change_user, created_at
-		FROM category_changes
-		WHERE category_guid = ? AND operation != ? AND id NOT IN (
-			SELECT category_change_id FROM category_change_sync_peers WHERE peer_id = ?
-		)
-		ORDER BY created_at ASC
+		SELECT cc.id, cc.guid, cc.category_guid, cc.operation, cc.category_fragment_id, cc.change_user, cc.created_at` +
+		unsentCategoryChanges + `
+		AND cc.category_guid = ? AND cc.operation != ?
+		ORDER BY cc.created_at ASC
 	`
-	rows, err := pubDB.Query(query, entityGUID, OperationSync, peerID)
+	rows, err := pubDB.Query(query, peerID, entityGUID, OperationSync)
 	if err != nil {
 		return nil, serr.Wrap(err, "failed to query pending category changes")
 	}

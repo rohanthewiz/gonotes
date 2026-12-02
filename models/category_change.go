@@ -213,35 +213,34 @@ func GetCategoryChangeWithFragment(changeID int64) (*CategoryChangeOutput, error
 	return change, nil
 }
 
+// unsentCategoryChanges is unsentNoteChanges for category changes: the
+// FROM/WHERE head of every "not yet sent to a peer" query, an anti-join on
+// the sync-peers primary key (category_change_id, peer_id) rather than
+// `NOT IN (SELECT …)`, which cost changes × marks (N-074; the reasoning,
+// measurements and why not a high-water mark are at unsentNoteChanges). It
+// binds one parameter, the peer id, FIRST; callers append ` AND …` on cc.
+const unsentCategoryChanges = `
+	FROM category_changes cc
+	LEFT JOIN category_change_sync_peers sp ON sp.category_change_id = cc.id AND sp.peer_id = ?
+	WHERE sp.category_change_id IS NULL`
+
 // GetUnsentCategoryChangesForPeer retrieves category changes not yet sent
 // to a peer, oldest first, capped at limit. All category change data lives
 // in the public database, so this is a single-database query.
 func GetUnsentCategoryChangesForPeer(peerID string, userGUID string, limit int) ([]CategoryChange, error) {
-	var query string
-	var args []any
+	// The peer binds first (it sits in unsentCategoryChanges' join).
+	query := `SELECT cc.id, cc.guid, cc.category_guid, cc.operation, cc.category_fragment_id, cc.change_user, cc.created_at` +
+		unsentCategoryChanges
+	args := []any{peerID}
 
 	if userGUID != "" {
 		// Filtered on the change row's owner rather than joined to the
 		// category: a hard-deleted category has no row to join, so its
 		// delete never reached the user's other spokes (N-065).
-		query = `
-			SELECT cc.id, cc.guid, cc.category_guid, cc.operation, cc.category_fragment_id, cc.change_user, cc.created_at
-			FROM category_changes cc
-			WHERE cc.change_user = ? AND cc.id NOT IN (
-				SELECT category_change_id FROM category_change_sync_peers WHERE peer_id = ?
-			)
-			ORDER BY cc.created_at ASC, cc.id ASC`
-		args = []any{userGUID, peerID}
-	} else {
-		query = `
-			SELECT cc.id, cc.guid, cc.category_guid, cc.operation, cc.category_fragment_id, cc.change_user, cc.created_at
-			FROM category_changes cc
-			WHERE cc.id NOT IN (
-				SELECT category_change_id FROM category_change_sync_peers WHERE peer_id = ?
-			)
-			ORDER BY cc.created_at ASC, cc.id ASC`
-		args = []any{peerID}
+		query += ` AND cc.change_user = ?`
+		args = append(args, userGUID)
 	}
+	query += ` ORDER BY cc.created_at ASC, cc.id ASC`
 	if limit > 0 {
 		query += " LIMIT ?"
 		args = append(args, limit)

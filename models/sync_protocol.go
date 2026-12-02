@@ -1017,23 +1017,14 @@ func MarkSyncChangesForPeer(changes []SyncChange, peerID string) {
 // they record changes this machine received, not changes it owes anyone.
 func CountUnsentChangesForPeer(peerID string, userGUID string) (int, error) {
 	noteCounts, err := queryBothNotes(func(en *dbEngine) ([]int, error) {
-		var q string
-		var args []any
+		// Anti-join head (N-074, see unsentNoteChanges): the peer binds
+		// first, then the operation, then the optional owner.
+		q := `SELECT COUNT(*)` + unsentNoteChanges + ` AND nc.operation != ?`
+		args := []any{peerID, OperationSync}
 		if userGUID != "" {
 			// Owner filter on the change row, as GetUnsentChangesForPeer.
-			q = `
-				SELECT COUNT(*) FROM note_changes nc
-				WHERE nc.change_user = ? AND nc.operation != ? AND nc.id NOT IN (
-					SELECT note_change_id FROM note_change_sync_peers WHERE peer_id = ?
-				)`
-			args = []any{userGUID, OperationSync, peerID}
-		} else {
-			q = `
-				SELECT COUNT(*) FROM note_changes nc
-				WHERE nc.operation != ? AND nc.id NOT IN (
-					SELECT note_change_id FROM note_change_sync_peers WHERE peer_id = ?
-				)`
-			args = []any{OperationSync, peerID}
+			q += ` AND nc.change_user = ?`
+			args = append(args, userGUID)
 		}
 		var n int
 		if err := en.QueryRow(q, args...).Scan(&n); err != nil {
@@ -1050,22 +1041,11 @@ func CountUnsentChangesForPeer(peerID string, userGUID string) (int, error) {
 		total += n
 	}
 
-	var catQuery string
-	var catArgs []any
+	catQuery := `SELECT COUNT(*)` + unsentCategoryChanges + ` AND cc.operation != ?`
+	catArgs := []any{peerID, OperationSync}
 	if userGUID != "" {
-		catQuery = `
-			SELECT COUNT(*) FROM category_changes cc
-			WHERE cc.change_user = ? AND cc.operation != ? AND cc.id NOT IN (
-				SELECT category_change_id FROM category_change_sync_peers WHERE peer_id = ?
-			)`
-		catArgs = []any{userGUID, OperationSync, peerID}
-	} else {
-		catQuery = `
-			SELECT COUNT(*) FROM category_changes cc
-			WHERE cc.operation != ? AND cc.id NOT IN (
-				SELECT category_change_id FROM category_change_sync_peers WHERE peer_id = ?
-			)`
-		catArgs = []any{OperationSync, peerID}
+		catQuery += ` AND cc.change_user = ?`
+		catArgs = append(catArgs, userGUID)
 	}
 
 	var catCount int
