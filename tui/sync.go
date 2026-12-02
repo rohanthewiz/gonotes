@@ -99,24 +99,44 @@ func (s *syncState) overdueSummary() string {
 	} else if ago := time.Since(*s.status.LastSync); ago > time.Minute {
 		parts = append(parts, "last synced "+humanAge(ago)+" ago")
 	}
-	if n := s.status.PushRejected; n > 0 {
-		parts = append(parts, refusedByHub(n))
-	}
+	parts = append(parts, syncProblems(s.status)...)
 	if len(parts) == 0 {
 		return "sync is due"
 	}
 	return strings.Join(parts, ", ")
 }
 
-// refusedByHub words the count of changes the hub turned down in the last
-// push. Those changes are not retried, and the cycle that carried them still
-// counts as a success, so this phrase is the only sign of them on screen; the
-// hub's reasons are in the log and in the status's PushRejections.
-func refusedByHub(n int) string {
-	if n == 1 {
-		return "1 change was refused by the hub"
+// syncProblems words what sync has not managed to land, for both sentences a
+// person reads (the banner's summary and the line after a sync). A cycle
+// with any of these still counts as a success, so these phrases are the only
+// sign of them on screen; the reasons are in the log and in the status.
+//
+// A change the hub refused but sync then repaired (by resending the item in
+// full) is not mentioned: it landed. What is left is what is still in
+// flight, and what needs a person:
+//
+//	PushRetrying     the hub refused for now; sent again next sync
+//	PullRetrying     a change from the hub could not be saved here; pulled again
+//	NeedsAttention   sync gave up; named by title when there is only one
+func syncProblems(st *models.SyncClientStatus) []string {
+	if st == nil {
+		return nil
 	}
-	return strconv.Itoa(n) + " changes were refused by the hub"
+	var parts []string
+	if n := st.PushRetrying; n > 0 {
+		parts = append(parts, plural(n, "item was", "items were")+" refused by the hub and will be sent again")
+	}
+	if n := st.PullRetrying; n > 0 {
+		parts = append(parts, plural(n, "change", "changes")+" from the hub could not be saved and will be pulled again")
+	}
+	if n := st.NeedsAttention; n > 0 {
+		if n == 1 && len(st.Attention) == 1 && st.Attention[0].Title != "" {
+			parts = append(parts, strconv.Quote(st.Attention[0].Title)+" could not be synced")
+		} else {
+			parts = append(parts, plural(n, "item", "items")+" could not be synced")
+		}
+	}
+	return parts
 }
 
 // plural renders a count with the right noun. Small enough to inline and
@@ -389,9 +409,9 @@ func syncSuccessLine(msg syncDoneMsg) string {
 		// run. Saying so beats a "Synced" that leaves the banner up.
 		line += " — " + plural(msg.status.Pending, "change", "changes") + " still queued"
 	}
-	if msg.status != nil && msg.status.PushRejected > 0 {
-		// "Synced" alone would be untrue for the changes the hub turned down.
-		line += " — " + refusedByHub(msg.status.PushRejected)
+	if problems := syncProblems(msg.status); len(problems) > 0 {
+		// "Synced" alone would be untrue for what did not land.
+		line += " — " + strings.Join(problems, ", ")
 	}
 	return line
 }

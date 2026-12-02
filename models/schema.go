@@ -470,6 +470,33 @@ func (en *dbEngine) createPublicOnlySchema() error {
 		return err
 	}
 
+	// --- sync_issues (spoke: changes that did not land) ---
+	// One row per item (note or category) whose last change in one direction
+	// did not land: waiting to be retried, waiting for a full-snapshot
+	// resend, or parked for a person to look at. A row is per item rather
+	// than per change because the remedy is per item: the hub holds back an
+	// item's later changes after one is refused, and a resend is one
+	// snapshot that supersedes all of them. See sync_issues.go.
+	//
+	// It lives on disk, not in the sync client, because the attempt counts
+	// must survive restarts: in prompt mode a process may well run one cycle
+	// per launch, and a count kept in memory would never reach its cap.
+	if err := en.ensureTable("sync_issues", `CREATE TABLE sync_issues (
+		peer_id     VARCHAR NOT NULL,
+		direction   VARCHAR NOT NULL,
+		entity_type VARCHAR NOT NULL,
+		entity_guid VARCHAR NOT NULL,
+		state       VARCHAR NOT NULL,
+		attempts    INTEGER NOT NULL DEFAULT 0,
+		change_guid VARCHAR,
+		reason      VARCHAR,
+		created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (peer_id, direction, entity_type, entity_guid)
+	)`); err != nil {
+		return err
+	}
+
 	return nil
 }
 

@@ -601,18 +601,34 @@
     } else {
       parts.push('last synced ' + formatRelativeTime(spokeStatus.last_sync));
     }
-    if (spokeStatus.last_error) {
+    if (spokeStatus.last_error && !(spokeStatus.pull_retrying > 0)) {
       // Named, not detailed: the full error is a Go wrap chain, and the thing
-      // the reader needs is that the hub is not answering right now.
+      // the reader needs is that the hub is not answering right now. A failed
+      // cycle with pull_retrying set failed for a different reason (a change
+      // from the hub could not be saved here), which is worded below instead.
       parts.push('the hub is not responding');
     }
-    if (spokeStatus.push_rejected > 0) {
-      // The last push went through, but the hub turned some changes down and
-      // they are not retried. A cycle like that is otherwise indistinguishable
-      // from a clean one, so it is said here; the reasons are in the server log
-      // and in push_rejections on the status.
-      parts.push(spokeStatus.push_rejected +
-        (spokeStatus.push_rejected === 1 ? ' change was' : ' changes were') + ' refused by the hub');
+    // What sync has not managed to land. A cycle with any of these still
+    // reads as a success, so this is the only place they show; the reasons
+    // are in the server log and on the status (push_rejections, attention).
+    // A refusal that sync repaired by resending the item in full landed, so
+    // push_rejected alone is not named.
+    const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
+    if (spokeStatus.push_retrying > 0) {
+      parts.push(plural(spokeStatus.push_retrying, 'item was', 'items were') +
+        ' refused by the hub and will be sent again');
+    }
+    if (spokeStatus.pull_retrying > 0) {
+      parts.push(plural(spokeStatus.pull_retrying, 'change', 'changes') +
+        ' from the hub could not be saved and will be pulled again');
+    }
+    if (spokeStatus.needs_attention > 0) {
+      const items = spokeStatus.attention || [];
+      if (spokeStatus.needs_attention === 1 && items.length === 1 && items[0].title) {
+        parts.push('“' + items[0].title + '” could not be synced');
+      } else {
+        parts.push(plural(spokeStatus.needs_attention, 'item', 'items') + ' could not be synced');
+      }
     }
     return parts.join(', ');
   }

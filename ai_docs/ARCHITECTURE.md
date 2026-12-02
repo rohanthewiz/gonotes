@@ -271,7 +271,34 @@ Spokes always **pull first**, then **push**. This is analogous to a git rebase w
 3. Spoke applies received changes locally, and pulls again until a page comes back empty.
    The closing pull acknowledges the last page.
 4. Spoke calls `POST /api/v1/sync/push` with its local changes
-5. Hub applies incoming changes and returns accepted/rejected results
+5. Hub applies incoming changes and returns accepted/rejected results, each
+   rejection saying whether a retry can help (`retry`)
+
+### Changes That Do Not Land
+
+A change can fail to apply on the receiving side. Sync no longer treats one as delivered
+regardless; each failure is settled by whether trying again can help (`models/sync_refusal.go`,
+`models/sync_issues.go`):
+
+```
+push, hub refuses with retry:true    change stays pending; push ends; sent again next cycle
+                                     (after 3 cycles, treated as below)
+push, hub refuses otherwise          change marked delivered; the item is resent as one full
+                                     snapshot (operation 9, built from disk when sent)
+push, the full snapshot refused too  item parked as "needs attention" in the sync status
+pull, transient apply failure        cycle fails, page NOT acknowledged, served again
+                                     (after 3 cycles, treated as below)
+pull, permanent apply failure        page acknowledged; item repaired from the hub's
+                                     /sync/snapshot copy, or parked if it has local edits
+```
+
+A failure is permanent when the change itself cannot land (a body diff against a base the
+receiver lacks, an update to an item it never got, an undecodable fragment); storage errors
+are retryable. The spoke sends `hold_after_refusal: true`, and the hub then refuses every later
+change to an item in the same push once one is refused, so a retried change can never land
+after its successors. Per-item state lives in the spoke's `sync_issues` table; parked items
+show in `GET /api/v1/sync/control/status` (`needs_attention`, `attention`) and are cleared by
+`POST /api/v1/sync/control/attention/dismiss`.
 
 ### Acknowledged Pull Delivery
 

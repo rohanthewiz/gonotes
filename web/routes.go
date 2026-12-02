@@ -167,4 +167,6 @@ func setupRoutes(s *rweb.Server) {
 	s.Post("/api/v1/sync/control/mode", api.SyncControlMode)
 	s.Post("/api/v1/sync/control/compact", api.SyncControlCompact)
 	s.Get("/api/v1/sync/control/compact", api.SyncControlCompactPreview) // dry run of the POST
+	// Clear items sync parked as needing attention (changes that did not land).
+	s.Post("/api/v1/sync/control/attention/dismiss", api.SyncControlDismissAttention)
 }

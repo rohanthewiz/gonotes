@@ -91,3 +91,42 @@ func TestSyncControlCompactOneNote(t *testing.T) {
 		t.Errorf("whole-log compact = %d → %d, want 4 → 2", b, a)
 	}
 }
+
+// POST /api/v1/sync/control/attention/dismiss clears parked sync items (N-059)
+// and answers with the status. Naming half an item is refused, so a client
+// bug cannot widen "dismiss this one" into "dismiss everything".
+func TestSyncControlDismissAttention(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	ts := newTestServer(t)
+	defer ts.cleanup()
+
+	path := "/api/v1/sync/control/attention/dismiss"
+	if status, resp := ts.request("POST", path, map[string]interface{}{}); status != http.StatusServiceUnavailable {
+		t.Errorf("without a sync client: %d, want 503: %v", status, resp)
+	}
+
+	if _, err := models.NewSyncClient(&models.SyncConfig{
+		Enabled: true, HubURL: "http://hub.invalid:8444", Username: "u", Password: "p",
+		Interval: time.Minute, Mode: models.SyncModePrompt, PromptAfter: time.Hour,
+	}); err != nil {
+		t.Fatalf("NewSyncClient: %v", err)
+	}
+	t.Cleanup(models.ResetSyncClientForTest)
+
+	if status, resp := ts.request("POST", path, map[string]interface{}{"entity_type": "note"}); status != http.StatusBadRequest {
+		t.Errorf("half-named item: %d, want 400: %v", status, resp)
+	}
+	status, resp := ts.request("POST", path, map[string]interface{}{"entity_type": "note", "entity_guid": "n-1"})
+	if status != http.StatusOK {
+		t.Fatalf("dismiss one: %d: %v", status, resp)
+	}
+	data, _ := resp["data"].(map[string]interface{})
+	if n, ok := data["needs_attention"].(float64); !ok || n != 0 {
+		t.Errorf("response is not the status with needs_attention 0: %v", resp)
+	}
+	if status, resp := ts.request("POST", path, nil); status != http.StatusOK {
+		t.Errorf("dismiss all: %d: %v", status, resp)
+	}
+}

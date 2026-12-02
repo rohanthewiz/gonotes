@@ -293,28 +293,44 @@ func TestTheBannerIsSilentWhenNothingIsDue(t *testing.T) {
 	}
 }
 
-// A push the hub partly refused is still a successful cycle, so the only way
-// the TUI can avoid calling it "Synced" without qualification is to carry the
-// refused count into both sentences a person reads: the status line after a
-// sync, and the banner's summary.
-func TestSyncSummariesMentionChangesTheHubRefused(t *testing.T) {
+// A cycle that left something unlanded is still a successful cycle, so the
+// only way the TUI can avoid calling it "Synced" without qualification is to
+// carry what is unresolved into both sentences a person reads: the status
+// line after a sync, and the banner's summary. A refusal that sync repaired
+// (PushRejected with nothing left over) is not a problem and is not named.
+func TestSyncSummariesMentionWhatDidNotLand(t *testing.T) {
 	now := time.Now()
-	refused := &models.SyncClientStatus{Enabled: true, LastSync: &now, PushRejected: 2}
+	unresolved := &models.SyncClientStatus{Enabled: true, LastSync: &now,
+		PushRejected: 3, PushRetrying: 2, PullRetrying: 1, NeedsAttention: 4}
+	repaired := &models.SyncClientStatus{Enabled: true, LastSync: &now, PushRejected: 2}
 	clean := &models.SyncClientStatus{Enabled: true, LastSync: &now}
 
-	if got := syncSuccessLine(syncDoneMsg{status: refused}); !strings.Contains(got, "2 changes were refused by the hub") {
-		t.Errorf("success line after a partly refused push = %q", got)
+	wants := []string{
+		"2 items were refused by the hub and will be sent again",
+		"1 change from the hub could not be saved and will be pulled again",
+		"4 items could not be synced",
 	}
-	if got := syncSuccessLine(syncDoneMsg{status: clean}); strings.Contains(got, "refused") {
-		t.Errorf("success line after a clean push mentions a refusal: %q", got)
+	line := syncSuccessLine(syncDoneMsg{status: unresolved})
+	banner := (&syncState{status: unresolved}).overdueSummary()
+	for _, w := range wants {
+		if !strings.Contains(line, w) {
+			t.Errorf("success line %q lacks %q", line, w)
+		}
+		if !strings.Contains(banner, w) {
+			t.Errorf("banner summary %q lacks %q", banner, w)
+		}
 	}
 
-	s := &syncState{status: refused}
-	if got := s.overdueSummary(); !strings.Contains(got, "2 changes were refused by the hub") {
-		t.Errorf("banner summary = %q", got)
+	for name, st := range map[string]*models.SyncClientStatus{"clean": clean, "repaired": repaired} {
+		if got := syncSuccessLine(syncDoneMsg{status: st}); strings.Contains(got, "hub") && strings.Contains(got, "refused") {
+			t.Errorf("success line after a %s push mentions a refusal: %q", name, got)
+		}
 	}
-	one := &syncState{status: &models.SyncClientStatus{Enabled: true, LastSync: &now, PushRejected: 1}}
-	if got := one.overdueSummary(); !strings.Contains(got, "1 change was refused by the hub") {
-		t.Errorf("banner summary for one refusal = %q", got)
+
+	// One parked item is named by its title.
+	one := &syncState{status: &models.SyncClientStatus{Enabled: true, LastSync: &now, NeedsAttention: 1,
+		Attention: []models.SyncIssue{{EntityType: "note", Title: "Groceries"}}}}
+	if got := one.overdueSummary(); !strings.Contains(got, `"Groceries" could not be synced`) {
+		t.Errorf("banner summary for one parked note = %q", got)
 	}
 }

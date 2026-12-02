@@ -167,6 +167,53 @@ func SyncControlSnooze(ctx rweb.Context) error {
 	return writeSuccess(ctx, http.StatusOK, client.GetStatus())
 }
 
+// SyncControlDismissAttention handles POST /api/v1/sync/control/attention/dismiss
+// Clears items sync has parked as needing attention (status.attention): the
+// changes that did not land and could not be repaired automatically.
+//
+// Request body: {"entity_type": "note", "entity_guid": "..."} for one item,
+// or {} for all of them. Naming only one of the two is a 400, so a client bug
+// cannot turn "dismiss this one" into "dismiss everything".
+//
+// Dismissing changes no data on either side. It is the answer to "I have
+// seen this and dealt with it (or decided not to)", and the status stops
+// reporting the item. An item still being retried or resent is not affected.
+// The response is the status after the dismissal.
+func SyncControlDismissAttention(ctx rweb.Context) error {
+	userGUID := GetCurrentUserGUID(ctx)
+	if userGUID == "" {
+		return writeError(ctx, http.StatusUnauthorized, "authentication required")
+	}
+
+	client := models.GetSyncClient()
+	if client == nil {
+		return writeError(ctx, http.StatusServiceUnavailable, "sync is not configured")
+	}
+
+	var req struct {
+		EntityType string `json:"entity_type"`
+		EntityGUID string `json:"entity_guid"`
+	}
+	if body := ctx.Request().Body(); len(body) > 0 {
+		if err := json.Unmarshal(body, &req); err != nil {
+			return writeError(ctx, http.StatusBadRequest, "invalid JSON body")
+		}
+	}
+	if (req.EntityType == "") != (req.EntityGUID == "") {
+		return writeError(ctx, http.StatusBadRequest,
+			"name an item with both entity_type and entity_guid, or neither to dismiss all")
+	}
+
+	n, err := client.DismissAttention(req.EntityType, req.EntityGUID)
+	if err != nil {
+		logger.LogErr(serr.Wrap(err, "failed to dismiss sync attention items"), "sync control error")
+		return writeError(ctx, http.StatusInternalServerError, "failed to dismiss")
+	}
+	logger.Info("Dismissed sync items needing attention", "count", n,
+		"entity_type", req.EntityType, "entity_guid", req.EntityGUID)
+	return writeSuccess(ctx, http.StatusOK, client.GetStatus())
+}
+
 // SyncControlMode handles POST /api/v1/sync/control/mode
 // Switches between prompt mode (nothing syncs unasked) and auto mode (a cycle
 // every interval) at runtime.

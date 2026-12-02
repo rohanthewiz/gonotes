@@ -79,9 +79,16 @@ type SyncPullResponse struct {
 }
 
 // SyncPushRequest is the request body for POST /api/v1/sync/push.
+//
+// HoldAfterRefusal asks the hub to refuse every later change to an entity in
+// this request once one change to it has been refused (see
+// ApplyPushedChanges). A spoke that retries and repairs refusals sends it; one
+// that marks the whole batch delivered must not, or the held-back changes
+// would be lost. A hub that predates it ignores the field.
 type SyncPushRequest struct {
-	PeerID  string       `json:"peer_id"`
-	Changes []SyncChange `json:"changes"`
+	PeerID           string       `json:"peer_id"`
+	Changes          []SyncChange `json:"changes"`
+	HoldAfterRefusal bool         `json:"hold_after_refusal,omitempty"`
 }
 
 // SyncPushResponse is the response body for POST /api/v1/sync/push.
@@ -91,9 +98,16 @@ type SyncPushResponse struct {
 }
 
 // SyncPushRejection describes why a particular change was rejected.
+//
+// Retry is the hub's verdict on whether sending the same change again can
+// help: true when the hub failed to apply it this time (a storage error),
+// false when the change itself cannot land (see sync_refusal.go). A hub that
+// predates the field never sets it, so its refusals read as permanent, which
+// is how every refusal was treated before the field existed.
 type SyncPushRejection struct {
 	GUID   string `json:"guid"`
 	Reason string `json:"reason"`
+	Retry  bool   `json:"retry,omitempty"`
 }
 
 // SyncStatusResponse is the response body for GET /api/v1/sync/status.
@@ -474,7 +488,7 @@ func ApplyIncomingSyncChange(change SyncChange) error {
 	case "category":
 		return applyIncomingCategoryChange(change)
 	default:
-		return serr.New("unknown entity type in sync change: " + change.EntityType)
+		return permanentApplyErr(serr.New("unknown entity type in sync change: " + change.EntityType))
 	}
 }
 
@@ -501,7 +515,7 @@ func applyIncomingNoteChange(change SyncChange) error {
 		// Deserialize the fragment from the generic any field
 		fragment, err := deserializeNoteFragment(change.Fragment)
 		if err != nil {
-			return serr.Wrap(err, "failed to deserialize note fragment for create")
+			return permanentApplyErr(serr.Wrap(err, "failed to deserialize note fragment for create"))
 		}
 
 		if existing != nil {
@@ -532,7 +546,7 @@ func applyIncomingNoteChange(change SyncChange) error {
 	case OperationUpdate:
 		fragment, err := deserializeNoteFragment(change.Fragment)
 		if err != nil {
-			return serr.Wrap(err, "failed to deserialize note fragment for update")
+			return permanentApplyErr(serr.Wrap(err, "failed to deserialize note fragment for update"))
 		}
 		return applyIncomingNoteUpdate(change, fragment)
 
@@ -540,7 +554,7 @@ func applyIncomingNoteChange(change SyncChange) error {
 		return ApplySyncNoteDelete(change.EntityGUID, change.GUID)
 
 	default:
-		return serr.New(fmt.Sprintf("unknown note operation: %d", change.Operation))
+		return permanentApplyErr(serr.New(fmt.Sprintf("unknown note operation: %d", change.Operation)))
 	}
 }
 
@@ -570,7 +584,7 @@ func applyIncomingCategoryChange(change SyncChange) error {
 
 		fragment, err := deserializeCategoryFragment(change.Fragment)
 		if err != nil {
-			return serr.Wrap(err, "failed to deserialize category fragment for create")
+			return permanentApplyErr(serr.Wrap(err, "failed to deserialize category fragment for create"))
 		}
 
 		if existingCat != nil {
@@ -597,7 +611,7 @@ func applyIncomingCategoryChange(change SyncChange) error {
 	case OperationUpdate:
 		fragment, err := deserializeCategoryFragment(change.Fragment)
 		if err != nil {
-			return serr.Wrap(err, "failed to deserialize category fragment for update")
+			return permanentApplyErr(serr.Wrap(err, "failed to deserialize category fragment for update"))
 		}
 
 		return ApplySyncCategoryUpdate(change.EntityGUID, fragment, change.GUID)
@@ -606,7 +620,7 @@ func applyIncomingCategoryChange(change SyncChange) error {
 		return ApplySyncCategoryDelete(change.EntityGUID, change.GUID)
 
 	default:
-		return serr.New(fmt.Sprintf("unknown category operation: %d", change.Operation))
+		return permanentApplyErr(serr.New(fmt.Sprintf("unknown category operation: %d", change.Operation)))
 	}
 }
 

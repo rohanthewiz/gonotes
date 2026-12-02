@@ -727,17 +727,24 @@ are accepted silently (not rejected).
 }
 ```
 
-**Rejected changes include a reason:**
+**Rejected changes include a reason, and whether sending them again can help:**
 ```json
 {
   "rejected": [
     {
       "guid": "change-uuid-2",
-      "reason": "failed to apply sync note update: note not found"
+      "reason": "note not found for sync update: note-uuid",
+      "retry": false
     }
   ]
 }
 ```
+
+`retry: true` means the hub failed to apply the change this time (a storage error);
+absent or false means the change itself cannot land as sent, and the sender should send
+the item as a full snapshot (operation 9) instead. With `"hold_after_refusal": true` in the
+request, once one change to an item is refused every later change to that item in the same
+request is refused too, with the same `retry`, so changes to one item never land out of order.
 
 ---
 

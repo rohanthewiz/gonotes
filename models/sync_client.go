@@ -76,8 +76,8 @@ type SyncClient struct {
 	// pushRejected is what the hub refused in the most recent push, and
 	// pushRejectedCount how many that was (the slice is capped, the count is
 	// not). A cycle that pushed and was partly refused still counts as a
-	// successful cycle, so lastError stays nil; these are how such a cycle
-	// stops looking identical to a clean one.
+	// successful cycle, so lastError stays nil. What became of each refusal
+	// (retried, resent in full, or parked) is in sync_issues, not here.
 	pushRejected      []SyncPushRejection
 	pushRejectedCount int
 
@@ -140,11 +140,26 @@ type SyncClientStatus struct {
 
 	// PushRejected is how many changes the hub refused in the most recent
 	// push, and PushRejections the first few of them with the hub's reasons.
-	// Zero and empty after a clean push. A refused change is not retried
-	// (see SyncClient.pushBatch), so this is the only place it shows up
-	// outside the log.
+	// Zero and empty after a clean push. A refusal is not by itself a
+	// problem any more: most are retried or repaired by a full resend (see
+	// sync_issues.go). The three counts below are what is still unresolved.
 	PushRejected   int                 `json:"push_rejected"`
 	PushRejections []SyncPushRejection `json:"push_rejections,omitempty"`
+
+	// PushRetrying is how many items the hub refused for now, whose changes
+	// stay queued and go again next sync. PullRetrying is how many items
+	// have a change from the hub that failed to apply and will be pulled
+	// again; while it is non-zero, LastError is that failure, not an
+	// unreachable hub.
+	PushRetrying int `json:"push_retrying"`
+	PullRetrying int `json:"pull_retrying"`
+
+	// NeedsAttention is how many items sync could not land or repair on its
+	// own, and Attention the first few of them with titles and reasons. They
+	// stay until the item syncs cleanly or the user dismisses them
+	// (DismissAttention).
+	NeedsAttention int         `json:"needs_attention"`
+	Attention      []SyncIssue `json:"attention,omitempty"`
 }
 
 // Schema for sync_state lives in schema.go (public database only). Keyed
@@ -412,12 +427,20 @@ func (sc *SyncClient) SnoozeDuration() time.Duration {
 // swallowed into 0 — this feeds a status line, and a count that cannot be
 // read is not worth failing a status poll over. The error is returned too, so
 // a caller that cares can log it.
+//
+// A full-snapshot resend the hub is owed counts as one pending change: it is
+// not a row in the change log, but it is something the next push must send,
+// and the exit sync decides whether to run from this count.
 func (sc *SyncClient) PendingChanges() (int, error) {
 	n, err := CountUnsentChangesForPeer(sc.peerID, "")
 	if err != nil {
 		return 0, serr.Wrap(err, "failed to count pending sync changes")
 	}
-	return n, nil
+	resends, err := ListSyncIssues(sc.peerID, SyncIssuePush, SyncIssueResend)
+	if err != nil {
+		return n, serr.Wrap(err, "failed to count queued resends")
+	}
+	return n + len(resends), nil
 }
 
 // Compact collapses the pending change log for this spoke's peer id. It is
@@ -545,7 +568,42 @@ func (sc *SyncClient) GetStatus() *SyncClientStatus {
 	} else {
 		logger.LogErr(err, "failed to count pending changes for sync status")
 	}
+	sc.addIssuesToStatus(status)
 	return status
+}
+
+// addIssuesToStatus fills the unresolved-issue counts and the first few
+// attention items. One read of sync_issues serves all of it; titles are
+// looked up only for the attention items shown.
+func (sc *SyncClient) addIssuesToStatus(status *SyncClientStatus) {
+	issues, err := ListSyncIssues(sc.peerID, "", "")
+	if err != nil {
+		logger.LogErr(err, "failed to read sync issues for sync status")
+		return
+	}
+	var attention []SyncIssue
+	for _, is := range issues {
+		switch {
+		case is.State == SyncIssueAttention:
+			status.NeedsAttention++
+			if len(attention) < maxRecordedRejections {
+				attention = append(attention, is)
+			}
+		case is.State == SyncIssueRetry && is.Direction == SyncIssuePush:
+			status.PushRetrying++
+		case is.State == SyncIssueRetry && is.Direction == SyncIssuePull:
+			status.PullRetrying++
+		}
+	}
+	status.Attention = withSyncIssueTitles(attention)
+}
+
+// DismissAttention clears items parked in the attention state: all of them
+// when entityType and entityGUID are empty, otherwise that one item. It
+// reports how many were cleared. Dismissing changes nothing on either side;
+// it only stops the status from reporting the item.
+func (sc *SyncClient) DismissAttention(entityType, entityGUID string) (int, error) {
+	return DismissSyncAttention(sc.peerID, entityType, entityGUID)
 }
 
 // syncLoop is the background goroutine that runs sync cycles on a timer.
@@ -940,8 +998,36 @@ func (sc *SyncClient) doAuthenticatedRequest(ctx context.Context, method, url st
 // Against a hub that predates acknowledged delivery the page comes back
 // without Delivery set, already marked, and the loop ends on has_more as it
 // always did.
+//
+// A change that fails to apply is settled by whether trying again can help
+// (see sync_refusal.go and sync_issues.go):
+//
+//	transient, page held, under maxSyncAttempts
+//	    stop here and fail the cycle. The page is not acknowledged, so the
+//	    hub serves it again next cycle; the changes before this one were
+//	    applied and are skipped by GUID when it comes back, and nothing after
+//	    it is applied out of order in the meantime.
+//	anything else
+//	    the page is acknowledged as before, and the item is repaired from the
+//	    hub's full copy of it, or parked for attention (repairPulledChange).
+//
+// A page marked on serve (an older hub) is never served again, so a transient
+// failure on one is settled the second way at once: waiting for a retry that
+// cannot come would only leave the item behind.
 func (sc *SyncClient) pullChanges(ctx context.Context) error {
 	var ackGUID, ackSum string // the page this cycle last applied; empty before the first
+
+	// Items with an unresolved pull issue, so that one landing can clear it
+	// without a lookup per applied change. A failed read only means a stale
+	// issue lingers until the next cycle.
+	pullIssues := map[string]bool{}
+	if open, err := ListSyncIssues(sc.peerID, SyncIssuePull, ""); err != nil {
+		logger.LogErr(err, "failed to read open pull issues")
+	} else {
+		for _, is := range open {
+			pullIssues[syncIssueKey(is.EntityType, is.EntityGUID)] = true
+		}
+	}
 
 	for {
 		q := url.Values{
@@ -990,20 +1076,45 @@ func (sc *SyncClient) pullChanges(ctx context.Context) error {
 			return serr.New("hub served an acknowledged page again", "ack", ackGUID)
 		}
 
-		// Apply each change with conflict detection
-		for _, change := range changes {
-			if err := sc.applyChangeWithConflictDetection(change); err != nil {
-				// Log and continue — one bad change shouldn't block the whole pull
-				logger.LogErr(err, "failed to apply pulled change",
-					"change_guid", change.GUID,
-					"entity_type", change.EntityType,
-					"entity_guid", change.EntityGUID,
-				)
-			}
-		}
-
 		hasMore := apiResp.Data.HasMore
 		held := apiResp.Data.Delivery == PullDeliveryAck
+
+		// Apply each change with conflict detection
+		for _, change := range changes {
+			key := syncIssueKey(change.EntityType, change.EntityGUID)
+			err := sc.applyChangeWithConflictDetection(change)
+			if err == nil {
+				if pullIssues[key] {
+					// The item is taking changes from the hub again.
+					if derr := deleteSyncIssue(sc.peerID, SyncIssuePull, change.EntityType, change.EntityGUID); derr != nil {
+						logger.LogErr(derr, "failed to clear a resolved pull issue")
+					}
+					delete(pullIssues, key)
+				}
+				continue
+			}
+
+			logger.LogErr(err, "failed to apply pulled change",
+				"change_guid", change.GUID,
+				"entity_type", change.EntityType,
+				"entity_guid", change.EntityGUID,
+				"permanent", boolStr(IsPermanentApplyError(err)),
+			)
+			if !IsPermanentApplyError(err) && held {
+				attempts, rerr := recordSyncRetry(sc.peerID, SyncIssuePull,
+					change.EntityType, change.EntityGUID, change.GUID, err.Error())
+				if rerr == nil && attempts < maxSyncAttempts {
+					return serr.Wrap(err, "a change from the hub could not be applied; it will be pulled again next sync",
+						"change_guid", change.GUID, "attempt", strconv.Itoa(attempts))
+				}
+				// Out of attempts, or they cannot be counted (and so not
+				// capped): settled like a permanent failure, below.
+			}
+			if rerr := sc.repairPulledChange(ctx, change, err); rerr != nil {
+				return rerr // the context ended mid-repair: leave the page unacknowledged
+			}
+			pullIssues[key] = true // repaired or parked; a later change may still clear it
+		}
 
 		logger.Info("Pulled changes from hub",
 			"count", len(changes),
@@ -1012,8 +1123,8 @@ func (sc *SyncClient) pullChanges(ctx context.Context) error {
 		)
 
 		// Applied, so this is the page the next pull acknowledges. A change
-		// that failed to apply above is acknowledged too: that was already
-		// the outcome when the hub marked on serve, and re-pulling a change
+		// that failed to apply above is acknowledged too only once it has
+		// been settled for good (repaired or parked): re-pulling a change
 		// that fails deterministically would only fail again.
 		ackGUID, ackSum = pageGUID, pageSum
 
@@ -1024,6 +1135,93 @@ func (sc *SyncClient) pullChanges(ctx context.Context) error {
 		}
 	}
 
+	return nil
+}
+
+// repairPulledChange settles a pulled change that will not apply by being
+// pulled again: it brings the item level with the hub by applying the hub's
+// full copy of it, or, when that is not safe or does not work, parks it for
+// attention.
+//
+// It is not safe while this spoke owes the hub something for the item (an
+// unsent edit of its own, or a queued resend). The hub's copy lacks that
+// edit, so applying it would put this spoke's copy out of step with the
+// change it is about to push, and which of the two should win is a person's
+// call, not sync's.
+//
+// It returns an error only when the context ended before the item could be
+// settled (the exit sync's timeout, say). Parking the item then would blame
+// it for the clock, so the caller stops instead, leaving the page
+// unacknowledged for the next cycle.
+func (sc *SyncClient) repairPulledChange(ctx context.Context, change SyncChange, applyErr error) error {
+	reason := applyErr.Error()
+
+	owed, err := hasUnsentLocalChanges(sc.peerID, change.EntityType, change.EntityGUID)
+	if err != nil {
+		setSyncAttention(sc.peerID, SyncIssuePull, change.EntityType, change.EntityGUID, change.GUID,
+			reason+"; could not check for local edits before repairing: "+err.Error())
+		return nil
+	}
+	if owed {
+		setSyncAttention(sc.peerID, SyncIssuePull, change.EntityType, change.EntityGUID, change.GUID,
+			reason+"; not repaired from the hub's copy because this item has local edits waiting to sync")
+		return nil
+	}
+
+	if err := sc.applyHubSnapshot(ctx, change.EntityType, change.EntityGUID); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return serr.Wrap(ctxErr, "pull stopped while repairing a change from the hub",
+				"change_guid", change.GUID)
+		}
+		setSyncAttention(sc.peerID, SyncIssuePull, change.EntityType, change.EntityGUID, change.GUID,
+			reason+"; the hub's full copy could not be applied either: "+err.Error())
+		return nil
+	}
+	if err := deleteSyncIssue(sc.peerID, SyncIssuePull, change.EntityType, change.EntityGUID); err != nil {
+		logger.LogErr(err, "failed to clear a pull issue after repairing it")
+	}
+	logger.Info("Repaired an item from the hub's full copy after a pulled change to it would not apply",
+		"entity_type", change.EntityType, "entity_guid", change.EntityGUID, "change_guid", change.GUID)
+	return nil
+}
+
+// applyHubSnapshot fetches the hub's full copy of an item
+// (GET /api/v1/sync/snapshot) and applies it here.
+//
+// The hub answers with a create, which a machine that already has the item
+// ignores, so it is applied as operation 9 (create-or-update by what is on
+// disk) instead. The row that applying it records is marked delivered to the
+// hub, which is where it came from.
+func (sc *SyncClient) applyHubSnapshot(ctx context.Context, entityType, entityGUID string) error {
+	q := url.Values{"entity_type": {entityType}, "entity_guid": {entityGUID}}
+	resp, err := sc.doAuthenticatedRequest(ctx, http.MethodGet,
+		sc.config.HubURL+"/api/v1/sync/snapshot?"+q.Encode(), nil)
+	if err != nil {
+		return serr.Wrap(err, "snapshot request failed")
+	}
+	defer resp.Body.Close()
+
+	var apiResp struct {
+		Success bool       `json:"success"`
+		Data    SyncChange `json:"data"`
+		Error   string     `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+		return serr.Wrap(err, "failed to decode snapshot response")
+	}
+	if !apiResp.Success {
+		return serr.New("the hub has no copy of this item", "status", strconv.Itoa(resp.StatusCode), "error", apiResp.Error)
+	}
+
+	snap := apiResp.Data
+	if snap.GUID == "" || snap.EntityGUID != entityGUID || snap.EntityType != entityType {
+		return serr.New("the hub answered with a snapshot of a different item", "entity_guid", snap.EntityGUID)
+	}
+	snap.Operation = OperationSync
+	if err := ApplyIncomingSyncChange(snap); err != nil {
+		return err
+	}
+	MarkChangeGUIDSyncedToPeer(snap.GUID, sc.peerID)
 	return nil
 }
 
@@ -1130,29 +1328,42 @@ func (sc *SyncClient) pushChanges(ctx context.Context) error {
 		}
 	}
 
+	// An item waiting for a full-snapshot resend may have gained changes
+	// since it was queued (the user kept editing it). The snapshot sent at
+	// the end of this push contains them, so they are marked delivered
+	// rather than sent as diffs against a base the hub does not have.
+	if err := sc.supersedeQueuedResends(); err != nil {
+		logger.LogErr(err, "failed to fold new changes into queued resends (sending them as they are)")
+	}
+
 	// The backlog goes out in batches until none is left. It used to be one
 	// batch per cycle, so after an import or a long spell offline "Sync now"
 	// (and the exit sync, which has nobody to press it again) moved 100
 	// changes and reported the cycle complete with the rest still queued.
 	//
-	//	┌─▶ read up to pushBatchSize unsent changes ──(none)──▶ done
+	//	┌─▶ read up to pushBatchSize unsent changes ──(none)──▶ resends ──▶ done
 	//	│        │
 	//	│   POST to the hub
 	//	│        │
-	//	│   mark the batch delivered, record what the hub refused
+	//	│   settle: mark what landed, and what the hub refused for good;
+	//	│   leave transient refusals pending; queue a resend per refused item
 	//	│        │
-	//	└──(more)┘
+	//	└──(more)┴──(any left pending)──▶ done; they go next cycle
 	//
 	// Two bounds keep the loop honest. A batch that starts with the same
 	// change as the one before it means marking did not take, and sending it
 	// again would repeat forever, so that is an error. And maxPushBatches caps
 	// one cycle's work; a backlog beyond it continues next cycle.
-	var rejected []SyncPushRejection
-	pushed := 0
+	//
+	// A batch that leaves changes pending for a retry ends the loop. Reading
+	// on would hand those same changes straight back (they are still the
+	// oldest unsent), and an immediate retry of a storage failure on the hub
+	// is unlikely to fare better than one a cycle later.
+	out := pushOutcome{open: sc.openPushIssues()}
 	previousFirst := ""
 	for batch := 0; batch < maxPushBatches; batch++ {
 		if err := ctx.Err(); err != nil {
-			return serr.Wrap(err, "push stopped before the backlog was sent", "pushed", strconv.Itoa(pushed))
+			return serr.Wrap(err, "push stopped before the backlog was sent", "pushed", strconv.Itoa(out.pushed))
 		}
 
 		// Use the same unified change stream that the hub uses for pulls,
@@ -1172,23 +1383,61 @@ func (sc *SyncClient) pushChanges(ctx context.Context) error {
 			previousFirst = first
 		}
 
-		batchRejected, err := sc.pushBatch(ctx, response.Changes)
-		if err != nil {
+		if err := sc.pushBatch(ctx, response.Changes, &out); err != nil {
 			return err
 		}
-		pushed += len(response.Changes)
-		rejected = append(rejected, batchRejected...)
-
-		if !response.HasMore {
+		if out.held > 0 || !response.HasMore {
 			break
 		}
 	}
 
-	sc.recordPushRejections(rejected)
-	if pushed > 0 {
-		logger.Info("Pushed changes to hub", "count", pushed-len(rejected), "rejected", len(rejected))
+	// Resends go last: each is the item as it stands after everything above,
+	// so nothing sent before it can make it stale. They wait for the next
+	// cycle when this one left changes pending, which keeps an item's held
+	// changes and its snapshot in order.
+	if out.held == 0 {
+		if err := sc.pushResends(ctx, &out); err != nil {
+			return err
+		}
+	}
+
+	sc.recordPushRejections(out.rejected)
+	if out.pushed > 0 || out.resent > 0 {
+		logger.Info("Pushed changes to hub",
+			"sent", out.pushed, "resent_in_full", out.resent,
+			"refused", len(out.rejected), "left_for_retry", out.held)
 	}
 	return nil
+}
+
+// pushOutcome accumulates what one push did, across its batches.
+type pushOutcome struct {
+	pushed   int                 // changes sent from the change log
+	resent   int                 // full snapshots sent
+	held     int                 // changes the hub refused that stay pending for a retry
+	rejected []SyncPushRejection // every refusal, change-log and resend alike
+
+	// open is each item with a push issue, by syncIssueKey, to its state.
+	// Loaded once per push and kept current as items change state, so that
+	// settling an accepted change (the common case) costs a map lookup
+	// rather than a query.
+	open map[string]string
+}
+
+// openPushIssues loads the state of every item with a push issue. A failed
+// read is logged and treated as none: the cost is that an issue an accepted
+// change would have resolved lingers until the next push.
+func (sc *SyncClient) openPushIssues() map[string]string {
+	open := map[string]string{}
+	issues, err := ListSyncIssues(sc.peerID, SyncIssuePush, "")
+	if err != nil {
+		logger.LogErr(err, "failed to read open push issues")
+		return open
+	}
+	for _, is := range issues {
+		open[syncIssueKey(is.EntityType, is.EntityGUID)] = is.State
+	}
+	return open
 }
 
 // pushBatchSize is how many changes one push request carries, and
@@ -1200,26 +1449,29 @@ const (
 	maxPushBatches = 1000
 )
 
-// pushBatch sends one batch to the hub, marks it delivered, and returns the
-// changes the hub refused.
-//
-// EVERY change in the batch is marked delivered, refused ones included. That
-// is a deliberate limit of this step, not an oversight. Marking only the
-// accepted ones would retry a refused change on every cycle forever, and the
-// push stream is ordered, so a few permanently refused changes at its head
-// would be re-sent indefinitely. Telling a transient refusal (worth retrying)
-// from a permanent one needs the hub to say which it is, which the protocol
-// does not yet do. What changed is that a refusal is no longer silent: each
-// one is logged with its reason and reported through the sync status (see
-// recordPushRejections), so "synced" can no longer hide an edit the hub did
-// not take.
-func (sc *SyncClient) pushBatch(ctx context.Context, changes []SyncChange) ([]SyncPushRejection, error) {
-	pushReq := SyncPushRequest{
-		PeerID:  sc.peerID,
-		Changes: changes,
+// pushBatch sends one batch of the change log to the hub and settles it.
+func (sc *SyncClient) pushBatch(ctx context.Context, changes []SyncChange, out *pushOutcome) error {
+	resp, err := sc.postPush(ctx, changes)
+	if err != nil {
+		return err
 	}
+	out.pushed += len(changes)
+	out.rejected = append(out.rejected, resp.Rejected...)
+	sc.settlePushBatch(changes, resp, out)
+	return nil
+}
 
-	body, err := json.Marshal(pushReq)
+// postPush sends changes to the hub and returns its verdict on each.
+//
+// It always asks for hold_after_refusal: this client retries what the hub
+// says to retry and resends the rest in full, which is exactly the case the
+// hub's hold-back is for (see ApplyPushedChanges).
+func (sc *SyncClient) postPush(ctx context.Context, changes []SyncChange) (*SyncPushResponse, error) {
+	body, err := json.Marshal(SyncPushRequest{
+		PeerID:           sc.peerID,
+		Changes:          changes,
+		HoldAfterRefusal: true,
+	})
 	if err != nil {
 		return nil, serr.Wrap(err, "failed to marshal push request")
 	}
@@ -1238,20 +1490,234 @@ func (sc *SyncClient) pushBatch(ctx context.Context, changes []SyncChange) ([]Sy
 	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
 		return nil, serr.Wrap(err, "failed to decode push response")
 	}
-
 	if !apiResp.Success {
 		return nil, serr.New("push request returned success=false")
 	}
+	return &apiResp.Data, nil
+}
 
-	// Mark the batch as synced so it won't be pushed again (see the function
-	// comment for why this includes what the hub refused).
-	MarkSyncChangesForPeer(changes, sc.peerID)
-
-	for _, rej := range apiResp.Data.Rejected {
-		logger.LogErr(serr.New("hub refused a pushed change; it will not be retried",
-			"change_guid", rej.GUID, "reason", rej.Reason))
+// settlePushBatch decides, for each change in a batch the hub answered,
+// whether it is delivered, and what happens to each item the hub refused.
+//
+// First one verdict per refused item, then the marking:
+//
+//	accepted                              delivered
+//	refused, item's verdict is "retry"    left pending; sent again next cycle
+//	refused, item's verdict is "resend"   delivered; a full snapshot of the
+//	                                      item follows (queuePushResend)
+//
+// An item's verdict is "retry" only when every refusal of it says Retry and
+// it has not yet been refused maxSyncAttempts cycles running. Anything else,
+// including a hub that predates the Retry field (so every refusal reads as
+// permanent), is "resend". That is the old behavior (mark it delivered) plus
+// a repair, and an item that cannot be repaired ends in the attention state
+// rather than silently.
+//
+// The verdict is per item, not per change, because the hub's hold-back gives
+// every later change to a refused item the same Retry as the first: they
+// stand or fall together, and retrying some of an item's changes while
+// marking others would reorder them.
+func (sc *SyncClient) settlePushBatch(changes []SyncChange, resp *SyncPushResponse, out *pushOutcome) {
+	refusals := make(map[string]SyncPushRejection, len(resp.Rejected))
+	for _, r := range resp.Rejected {
+		refusals[r.GUID] = r
 	}
-	return apiResp.Data.Rejected, nil
+
+	type verdict struct {
+		resend     bool
+		entityType string
+		entityGUID string
+		changeGUID string // the item's first refused change
+		reason     string
+	}
+	verdicts := map[string]*verdict{}
+	var order []string // item keys in batch order, so logging and queueing are deterministic
+
+	for _, ch := range changes {
+		rej, refused := refusals[ch.GUID]
+		if !refused {
+			continue
+		}
+		key := syncIssueKey(ch.EntityType, ch.EntityGUID)
+		if v, seen := verdicts[key]; seen {
+			if !rej.Retry {
+				v.resend = true // any permanent refusal settles the item
+			}
+			continue
+		}
+
+		v := &verdict{entityType: ch.EntityType, entityGUID: ch.EntityGUID, changeGUID: ch.GUID, reason: rej.Reason}
+		verdicts[key] = v
+		order = append(order, key)
+		// A permanent refusal, or an item already owed a full resend (the
+		// snapshot will carry this change too, so retrying it separately
+		// would only send it twice and forget the resend).
+		if !rej.Retry || out.open[key] == SyncIssueResend {
+			v.resend = true
+			continue
+		}
+		attempts, err := recordSyncRetry(sc.peerID, SyncIssuePush, ch.EntityType, ch.EntityGUID, ch.GUID, rej.Reason)
+		if err != nil {
+			// A retry that cannot be counted cannot be capped; resend instead.
+			logger.LogErr(err, "failed to count a refused push for retry; resending the item in full")
+			v.resend = true
+		} else if attempts >= maxSyncAttempts {
+			v.resend = true
+			v.reason = rej.Reason + " (refused " + strconv.Itoa(attempts) + " times)"
+		} else {
+			out.open[key] = SyncIssueRetry
+		}
+	}
+
+	var deliver []SyncChange
+	for _, ch := range changes {
+		v, itemRefused := verdicts[syncIssueKey(ch.EntityType, ch.EntityGUID)]
+		_, refused := refusals[ch.GUID]
+		switch {
+		case !refused:
+			deliver = append(deliver, ch)
+			// An earlier cycle's issue with this item is resolved by this
+			// change landing, unless the item was also refused just now.
+			if !itemRefused {
+				sc.settleLandedChange(ch, out.open)
+			}
+		case v.resend:
+			deliver = append(deliver, ch)
+		default:
+			out.held++
+		}
+	}
+	MarkSyncChangesForPeer(deliver, sc.peerID)
+
+	for _, key := range order {
+		v := verdicts[key]
+		if !v.resend {
+			logger.LogErr(serr.New("hub refused a pushed change for now; it stays queued and is sent again next sync",
+				"entity_type", v.entityType, "entity_guid", v.entityGUID, "change_guid", v.changeGUID, "reason", v.reason))
+			continue
+		}
+		logger.LogErr(serr.New("hub refused a pushed change; the item will be sent to it in full",
+			"entity_type", v.entityType, "entity_guid", v.entityGUID, "change_guid", v.changeGUID, "reason", v.reason))
+		if err := queuePushResend(sc.peerID, v.entityType, v.entityGUID, v.changeGUID, v.reason); err != nil {
+			// The refused change is already marked delivered, so with no
+			// resend queued nothing else will carry it. Say so.
+			setSyncAttention(sc.peerID, SyncIssuePush, v.entityType, v.entityGUID, v.changeGUID,
+				v.reason+"; a full resend could not be queued: "+err.Error())
+			out.open[key] = SyncIssueAttention
+			continue
+		}
+		out.open[key] = SyncIssueResend
+	}
+}
+
+// settleLandedChange clears what a change landing on the hub resolves for its
+// item. A pending retry is resolved by any change of the item landing (the
+// hub is taking its changes again). A queued resend or a parked item is not:
+// a body diff can land on a base that differs from this spoke's, so only the
+// resend itself, or a delete, proves the two sides hold the same thing.
+// open is the push's map of item states (see pushOutcome.open).
+func (sc *SyncClient) settleLandedChange(ch SyncChange, open map[string]string) {
+	key := syncIssueKey(ch.EntityType, ch.EntityGUID)
+	state, has := open[key]
+	if !has {
+		return
+	}
+	if state == SyncIssueRetry || ch.Operation == OperationDelete {
+		if err := deleteSyncIssue(sc.peerID, SyncIssuePush, ch.EntityType, ch.EntityGUID); err != nil {
+			logger.LogErr(err, "failed to clear a resolved push issue")
+			return
+		}
+		delete(open, key)
+	}
+}
+
+// supersedeQueuedResends marks delivered every unsent change to an item that
+// is waiting for a full-snapshot resend (see pushChanges).
+func (sc *SyncClient) supersedeQueuedResends() error {
+	queued, err := ListSyncIssues(sc.peerID, SyncIssuePush, SyncIssueResend)
+	if err != nil || len(queued) == 0 {
+		return err
+	}
+	items := make(map[string]bool, len(queued))
+	for _, is := range queued {
+		items[syncIssueKey(is.EntityType, is.EntityGUID)] = true
+	}
+	return supersedeUnsentChanges(sc.peerID, items)
+}
+
+// pushResends sends a full snapshot of every item the hub is owed one, built
+// from what is on disk now (see buildResendChange), and settles each:
+//
+//	landed                                 the item's issue is resolved
+//	refused, Retry, under maxSyncAttempts  stays queued for the next cycle
+//	refused otherwise                      attention: a full snapshot of
+//	                                       the item is what the hub refuses
+//
+// A resend is never resent because it was refused permanently: that is the
+// loop the attention state exists to end.
+func (sc *SyncClient) pushResends(ctx context.Context, out *pushOutcome) error {
+	queued, err := ListSyncIssues(sc.peerID, SyncIssuePush, SyncIssueResend)
+	if err != nil {
+		return serr.Wrap(err, "failed to read the items queued for a full resend")
+	}
+	orderResends(queued)
+
+	for start := 0; start < len(queued); start += pushBatchSize {
+		if err := ctx.Err(); err != nil {
+			return serr.Wrap(err, "push stopped before the queued resends were sent")
+		}
+		chunk := queued[start:min(start+pushBatchSize, len(queued))]
+
+		changes := make([]SyncChange, 0, len(chunk))
+		issueFor := make(map[string]SyncIssue, len(chunk)) // by resend change GUID
+		for _, is := range chunk {
+			ch, err := buildResendChange(is.EntityType, is.EntityGUID)
+			if err != nil {
+				setSyncAttention(sc.peerID, SyncIssuePush, is.EntityType, is.EntityGUID, is.ChangeGUID,
+					is.Reason+"; a full snapshot to resend could not be built: "+err.Error())
+				continue
+			}
+			changes = append(changes, ch)
+			issueFor[ch.GUID] = is
+		}
+		if len(changes) == 0 {
+			continue
+		}
+
+		resp, err := sc.postPush(ctx, changes)
+		if err != nil {
+			return serr.Wrap(err, "full-snapshot resend failed")
+		}
+		out.resent += len(changes)
+		out.rejected = append(out.rejected, resp.Rejected...)
+
+		refused := make(map[string]SyncPushRejection, len(resp.Rejected))
+		for _, r := range resp.Rejected {
+			refused[r.GUID] = r
+		}
+		for _, ch := range changes {
+			is := issueFor[ch.GUID]
+			rej, bad := refused[ch.GUID]
+			switch {
+			case !bad:
+				if err := deleteSyncIssue(sc.peerID, SyncIssuePush, is.EntityType, is.EntityGUID); err != nil {
+					logger.LogErr(err, "failed to clear a push issue after its resend landed")
+				}
+				logger.Info("Resent an item in full after the hub refused a change to it",
+					"entity_type", is.EntityType, "entity_guid", is.EntityGUID, "refused_change", is.ChangeGUID)
+			case rej.Retry && is.Attempts+1 < maxSyncAttempts:
+				is.Attempts++
+				is.Reason = rej.Reason
+				if err := putSyncIssue(sc.peerID, is); err != nil {
+					logger.LogErr(err, "failed to count a refused resend")
+				}
+			default:
+				setSyncAttention(sc.peerID, SyncIssuePush, is.EntityType, is.EntityGUID, is.ChangeGUID,
+					"the hub refused this item's full copy too: "+rej.Reason)
+			}
+		}
+	}
+	return nil
 }
 
 // maxRecordedRejections caps how many refusals the status keeps. The count is

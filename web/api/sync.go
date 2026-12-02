@@ -176,8 +176,10 @@ func PullChanges(ctx rweb.Context) error {
 // Each change is checked for idempotency (duplicate GUIDs are accepted
 // silently) and dispatched to the appropriate ApplySync* function.
 //
-// Request body: SyncPushRequest { peer_id, changes[] }
-// Response: SyncPushResponse { accepted[], rejected[] }
+// Request body: SyncPushRequest { peer_id, changes[], hold_after_refusal }
+// Response: SyncPushResponse { accepted[], rejected[] }, each rejection with
+// retry true when the change may land if sent again (see
+// models.ApplyPushedChanges for both flags).
 func PushChanges(ctx rweb.Context) error {
 	// Authentication required
 	userGUID := GetCurrentUserGUID(ctx)
@@ -196,53 +198,18 @@ func PushChanges(ctx rweb.Context) error {
 		return writeError(ctx, http.StatusBadRequest, "peer_id is required")
 	}
 
-	// Process each change — collect accepted/rejected results
-	var accepted []string
-	var rejected []models.SyncPushRejection
-
-	for _, change := range req.Changes {
-		// Override the User field with the authenticated user's GUID to prevent
-		// impersonation — a spoke cannot claim to be a different user
-		change.User = userGUID
-
-		err := models.ApplyIncomingSyncChange(change)
-		if err != nil {
-			logger.LogErr(err, "failed to apply incoming sync change",
-				"change_guid", change.GUID,
-				"entity_type", change.EntityType,
-			)
-			rejected = append(rejected, models.SyncPushRejection{
-				GUID:   change.GUID,
-				Reason: err.Error(),
-			})
-			continue
-		}
-		accepted = append(accepted, change.GUID)
-
-		// The pusher already has this change — it is theirs. Marking it keeps
-		// the next pull from handing it straight back: the row just recorded
-		// carries the same GUID they sent, so it is findable by name.
-		models.MarkChangeGUIDSyncedToPeer(change.GUID, req.PeerID)
-	}
-
-	// Return empty slices instead of nil for clean JSON serialization
-	if accepted == nil {
-		accepted = []string{}
-	}
-	if rejected == nil {
-		rejected = []models.SyncPushRejection{}
-	}
+	// Apply each change and classify each refusal. The User override (a
+	// spoke cannot write as anyone else) and the delivered-to-pusher marking
+	// happen inside, next to the apply they belong to.
+	resp := models.ApplyPushedChanges(req.PeerID, userGUID, req.Changes, req.HoldAfterRefusal)
 
 	logger.Info("Sync push completed",
 		"peer_id", req.PeerID,
-		"accepted", len(accepted),
-		"rejected", len(rejected),
+		"accepted", len(resp.Accepted),
+		"rejected", len(resp.Rejected),
 	)
 
-	return writeSuccess(ctx, http.StatusOK, models.SyncPushResponse{
-		Accepted: accepted,
-		Rejected: rejected,
-	})
+	return writeSuccess(ctx, http.StatusOK, resp)
 }
 
 // GetSnapshot handles GET /api/v1/sync/snapshot

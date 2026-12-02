@@ -49,8 +49,9 @@ func ApplySyncNoteCreate(noteGUID, title string, fragment NoteFragment, authored
 	}
 
 	// A create should never carry a diff — there is no base to apply it to.
+	// Permanent: the same create fails the same way however often it is sent.
 	if fragment.BodyIsDiff {
-		return nil, serr.New("cannot apply body diff for note creation — need full body snapshot")
+		return nil, permanentApplyErr(serr.New("cannot apply body diff for note creation — need full body snapshot"))
 	}
 
 	en := noteEngine(isPrivate)
@@ -121,7 +122,10 @@ func ApplySyncNoteUpdate(noteGUID string, fragment NoteFragment, authoredAt time
 		return serr.Wrap(err, "failed to get existing note for sync update")
 	}
 	if existing == nil {
-		return serr.New("note not found for sync update: " + noteGUID)
+		// Permanent: this machine lacks the note the update builds on, and
+		// resending the update cannot supply it. A full snapshot can (see
+		// the spoke's resend in sync_issues.go).
+		return permanentApplyErr(serr.New("note not found for sync update: " + noteGUID))
 	}
 
 	// fieldBits are the fields stored on the note row itself. Categories live
@@ -150,7 +154,9 @@ func ApplySyncNoteUpdate(noteGUID string, fragment NoteFragment, authoredAt time
 			}
 			newBody, derr := applyBodyDiff(currentBody, fragment.Body.String)
 			if derr != nil {
-				return serr.Wrap(derr, "failed to apply body diff during sync update")
+				// Permanent: the diff was cut against a body this machine
+				// does not hold, and it will not patch any better next time.
+				return permanentApplyErr(serr.Wrap(derr, "failed to apply body diff during sync update"))
 			}
 			resolved.Body = sql.NullString{String: newBody, Valid: true}
 		} else {
@@ -322,6 +328,20 @@ func ApplySyncCategoryUpdate(categoryGUID string, fragment CategoryFragment, ori
 	if len(setClauses) == 0 {
 		return nil
 	}
+
+	// The UPDATE below matches nothing for a category this machine does not
+	// have, and used to report success anyway, recording a relay row for an
+	// edit that landed nowhere. Like the note side, that is a refusal the
+	// sender cannot fix by resending the same update (a full snapshot,
+	// operation 9, creates the category instead). Checked by lookup rather
+	// than RowsAffected, which an engine may report as rows changed rather
+	// than rows matched.
+	if existing, err := GetCategoryByGUID(categoryGUID); err != nil {
+		return serr.Wrap(err, "failed to get existing category for sync update")
+	} else if existing == nil {
+		return permanentApplyErr(serr.New("category not found for sync update: " + categoryGUID))
+	}
+
 	setClauses = append(setClauses, "updated_at = CURRENT_TIMESTAMP")
 
 	query := "UPDATE categories SET " + joinStrings(setClauses, ", ") + " WHERE guid = ?"
