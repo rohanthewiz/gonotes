@@ -51,21 +51,31 @@ func (p Page) renderHead(b *element.Builder) any {
 		b.Text(buildbadge.Head()),
 		// CSS
 		b.Link("rel", "stylesheet", "href", static.URL("css/app.css")),
-		// Highlight.js CSS theme - chosen based on current theme (default to dark)
-		b.Link("rel", "stylesheet", "id", "hljs-theme", "href", "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github-dark.min.css"),
+		// The rendering libraries are vendored and linked by content hash
+		// (scripts/vendor_libs.sh, N-072). They used to come from jsdelivr,
+		// marked and mermaid unpinned, so an upstream release changed every
+		// install and an offline page rendered nothing.
+		//
+		// Highlight.js theme, swapped with the app theme: both URLs ride on
+		// the link as data attributes, so the swap (inline below, and
+		// toggleTheme in app.js) never has to know a path.
+		b.Link("rel", "stylesheet", "id", "hljs-theme",
+			"href", static.URL("vendor/highlight/styles/github-dark.min.css"),
+			"data-dark", static.URL("vendor/highlight/styles/github-dark.min.css"),
+			"data-light", static.URL("vendor/highlight/styles/github.min.css")),
 		// Update hljs theme link based on saved preference
-		b.Script().T(`(function(){var t=localStorage.getItem('gonotes-theme')||'dark-green';if(t!=='dark-green'){var l=document.getElementById('hljs-theme');if(l)l.href='https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github.min.css';}})();`),
+		b.Script().T(`(function(){var t=localStorage.getItem('gonotes-theme')||'dark-green';if(t!=='dark-green'){var l=document.getElementById('hljs-theme');if(l)l.href=l.getAttribute('data-light');}})();`),
 		// Marked.js for Markdown rendering
-		b.Script("src", "https://cdn.jsdelivr.net/npm/marked/marked.min.js").R(),
+		b.Script("src", static.URL("vendor/marked/marked.min.js")).R(),
 		// DOMPurify for XSS prevention
-		b.Script("src", "https://cdn.jsdelivr.net/npm/dompurify@3.0.6/dist/purify.min.js").R(),
+		b.Script("src", static.URL("vendor/dompurify/purify.min.js")).R(),
 		// Highlight.js core - includes JavaScript, TypeScript, HTML, CSS, JSON
-		b.Script("src", "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js").R(),
+		b.Script("src", static.URL("vendor/highlight/highlight.min.js")).R(),
 		// Additional language packs not included in highlight.js core
-		b.Script("src", "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/go.min.js").R(),
-		b.Script("src", "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/python.min.js").R(),
-		b.Script("src", "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/bash.min.js").R(),
-		b.Script("src", "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/sql.min.js").R(),
+		b.Script("src", static.URL("vendor/highlight/languages/go.min.js")).R(),
+		b.Script("src", static.URL("vendor/highlight/languages/python.min.js")).R(),
+		b.Script("src", static.URL("vendor/highlight/languages/bash.min.js")).R(),
+		b.Script("src", static.URL("vendor/highlight/languages/sql.min.js")).R(),
 		// The @msgpack/msgpack script tag that used to sit here is gone on
 		// purpose. Its URL (unpkg, "@latest", /dist/msgpack.min.js) has answered
 		// 404 since msgpack 3.0 moved the bundle to /dist.umd/ in February 2025,
@@ -74,8 +84,11 @@ func (p Page) renderHead(b *element.Builder) any {
 		// failed, render-blocking request per page load. Body encoding is now
 		// switched off explicitly in app.js (USE_MSGPACK_ENCODING), where the
 		// reasons are given.
-		// Mermaid.js for rendering diagrams in ```mermaid code blocks
-		b.Script("src", "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js").R(),
+		// Mermaid.js for rendering diagrams in ```mermaid code blocks. Deferred:
+		// at 3.5 MB it is by far the largest script, and nothing needs it
+		// before the first note with a diagram is shown (app.js checks
+		// typeof mermaid before every use).
+		b.Script("src", static.URL("vendor/mermaid/mermaid.min.js"), "defer", "defer").R(),
 	)
 }
 

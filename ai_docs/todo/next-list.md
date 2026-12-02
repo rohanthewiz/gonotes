@@ -61,16 +61,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   restart, which discards the form. Refresh the token while active, and on
   a 401 during an edit ask for the password in place.
 
-- **N-072** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  The page needs five CDN scripts to render a note (marked, DOMPurify,
-  highlight.js, mermaid; msgpack is gone as of N-056). `marked` is unpinned
-  and mermaid is `@11`, so an upstream release changes every install, and
-  offline the body pane silently keeps the previous note's content.
-  Separately, a stopped server shows a "Failed to fetch" toast each minute
-  while the status bar still says "Synced". Vendor and pin the libraries
-  beside Monaco, fall back to escaped text when one is missing, and drive a
-  "server unreachable" status from consecutive poll failures.
-
 - **N-073** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   Avoidable web client costs with the whole library loaded (N-028 stays
   parked; these apply within it). Every save, delete and batch action
@@ -276,6 +266,32 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-072** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0014-n070-n086-n071-n072-server-hardening-assets` — The page needed five CDN scripts
+  to render a note, marked and mermaid unpinned; offline the pane kept the
+  previous note; a stopped server toasted "Failed to fetch" every minute
+  under a "Synced" status. Done:
+  - **Vendored and pinned** by `scripts/vendor_libs.sh` into
+    `web/static/vendor/` (3.6 MB, mostly mermaid) and linked through
+    `static.URL`: marked 15.0.12 (what the unpinned URL actually served:
+    jsdelivr's root `marked.min.js` stops at 15.x), DOMPurify 3.5.0 (was
+    3.0.6, older than several bypass fixes; same API), highlight.js 11.9.0
+    with the four languages and both themes, mermaid 11.17.2 (what `@11`
+    served), deferred. The hljs theme swap reads both URLs from the link's
+    data attributes.
+  - **Fallback:** `renderNoteBodyHtml` shows the body as escaped text under
+    a notice when marked or DOMPurify is missing or throws; never
+    unsanitized HTML.
+  - **Server unreachable:** `apiRequest` reports each request's contact
+    (`noteServerContact`); two consecutive failures (no response, or
+    502/503/504) set the status bar to "Server unreachable" with one toast,
+    and the next success restores it and says so. The spoke status poll is
+    quiet now, so nothing toasts every minute; a user action still does.
+  Headless Chrome over CDP (13 checks, external hosts blocked): no request
+  leaves the server, Go highlighting and a mermaid SVG render, the theme
+  swap, the fallback (escaped, pane updated), unreachable and back across a
+  real server stop and restart.
 
 - **N-071** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0014-n070-n086-n071-n072-server-hardening-assets` — Static assets were versioned by

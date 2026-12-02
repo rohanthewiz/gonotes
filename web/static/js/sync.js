@@ -578,7 +578,9 @@
 
   async function pollSpokeSync() {
     try {
-      const resp = await apiRequest('/sync/control/status');
+      // quiet: a failed poll is reported once by the status bar's "Server
+      // unreachable" (app.js), not by a toast every minute.
+      const resp = await apiRequest('/sync/control/status', { quiet: true });
       spokeStatus = (resp && resp.data) ? resp.data : null;
     } catch (err) {
       // An unreachable server is a condition the rest of the UI already

@@ -1416,6 +1416,13 @@ mark.note-search-hit-current {
   margin-bottom: var(--spacing-md);
 }
 
+/* The plain-text fallback when the markdown libraries are missing (N-072):
+   the note as written, wrapped rather than scrolled sideways. */
+.markdown-content pre.render-fallback {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .markdown-content pre code {
   background: none;
   padding: 0;

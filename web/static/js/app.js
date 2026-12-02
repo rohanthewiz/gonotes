@@ -348,10 +348,24 @@
     }
 
     try {
-      const response = await fetch(`${API_BASE}${endpoint}`, {
-        ...options,
-        headers
-      });
+      let response;
+      try {
+        response = await fetch(`${API_BASE}${endpoint}`, {
+          ...options,
+          headers
+        });
+      } catch (networkError) {
+        // No response at all: the server is down or the network is. Say so
+        // in words rather than the browser's "Failed to fetch", and count it
+        // toward the status bar's "Server unreachable" (noteServerContact).
+        noteServerContact(false);
+        const err = new Error('Cannot reach the GoNotes server');
+        err.unreachable = true;
+        throw err;
+      }
+      // A gateway's 502/503/504 means the same from here: the server behind
+      // it is not answering (503 is also what a server shutting down sends).
+      noteServerContact(![502, 503, 504].includes(response.status));
 
       const data = await response.json();
 
@@ -392,9 +406,51 @@
       return data;
     } catch (error) {
       console.error('API request error:', error);
+      // Background polls pass quiet, so an unreachable server is reported by
+      // the status bar (noteServerContact), not a toast a minute; something
+      // the user did, like Save, still says why it failed.
       if (!quiet) showToast(error.message, 'error');
       throw error;
     }
+  }
+
+  // ============================================
+  // Server reachability
+  // ============================================
+  //
+  // A stopped server used to show a "Failed to fetch" toast every minute
+  // while the status bar went on saying "Synced" (N-072). Every request now
+  // reports whether it reached the server; after UNREACHABLE_AFTER
+  // consecutive failures the status bar says "Server unreachable" (and the
+  // per-request toasts stop), and the first request that gets through puts
+  // back what it said before and says so once. The periodic polls (note
+  // locks every 30s, sync status every minute; both quiet) are what notice,
+  // so it takes about a minute either way.
+  const UNREACHABLE_AFTER = 2;
+  const serverReach = { failures: 0, unreachable: false, saved: null };
+
+  function noteServerContact(ok) {
+    if (ok) {
+      serverReach.failures = 0;
+      if (!serverReach.unreachable) return;
+      serverReach.unreachable = false;
+      const saved = serverReach.saved || { status: 'synced', text: 'Ready' };
+      serverReach.saved = null;
+      updateSyncStatus(saved.status, saved.text);
+      showToast('Connected to the server again', 'success');
+      return;
+    }
+    serverReach.failures++;
+    if (serverReach.unreachable || serverReach.failures < UNREACHABLE_AFTER) return;
+    serverReach.unreachable = true;
+    const statusEl = document.getElementById('sync-status');
+    const textEl = document.getElementById('sync-status-text');
+    serverReach.saved = {
+      status: statusEl ? statusEl.className.replace(/^sync-status\s*/, '').split(' ')[0] || 'synced' : 'synced',
+      text: textEl ? textEl.textContent : 'Ready'
+    };
+    updateSyncStatus('error', 'Server unreachable');
+    showToast('Cannot reach the GoNotes server', 'error');
   }
 
   // ============================================
@@ -1177,10 +1233,10 @@
     if (btn) btn.textContent = next === 'dark-green' ? '\u2600' : '\u263E';
     // Update highlight.js theme for code blocks
     const hljsLink = document.getElementById('hljs-theme');
+    // Both stylesheets' URLs (vendored, content-hashed) are on the link
+    // element; see page.go.
     if (hljsLink) {
-      hljsLink.href = next === 'dark-green'
-        ? 'https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github-dark.min.css'
-        : 'https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github.min.css';
+      hljsLink.href = hljsLink.getAttribute(next === 'dark-green' ? 'data-dark' : 'data-light');
     }
   };
 
@@ -1836,13 +1892,10 @@
     // Each row displays a bold category name followed by its selected subcategories.
     window.app._renderPreviewCategories(note.id);
 
-    // Render markdown content.
-    // DOMPurify must allow data: URIs for base64 embedded images.
+    // Render markdown content (renderNoteBodyHtml falls back to plain text
+    // when the rendering libraries are missing).
     const content = note.body || '';
-    const html = DOMPurify.sanitize(marked.parse(content), {
-      ADD_ATTR: ['class', 'id', 'data-note-guid'],
-      ADD_TAGS: ['div', 'a'],
-    });
+    const html = renderNoteBodyHtml(content);
     document.getElementById('preview-content').innerHTML = html || '<p class="text-muted">No content</p>';
 
     // Convert note link syntax [[note:UUID|Title]] to clickable links
@@ -1857,6 +1910,32 @@
 
     // If the in-note search bar is open, re-run the query against the new content.
     if (window.app.refreshNoteSearch) window.app.refreshNoteSearch();
+  }
+
+  // renderNoteBodyHtml turns a note body into the preview's HTML: markdown
+  // through marked, sanitized by DOMPurify (which must allow data: URIs for
+  // base64 embedded images).
+  //
+  // When either library is missing (a script that failed to load) or marked
+  // throws, the body is shown as escaped plain text under a one-line notice
+  // instead (N-072). Before, the ReferenceError escaped this function, the
+  // preview was never written, and the pane silently kept the previous
+  // note's content. Never unsanitized HTML: without DOMPurify, marked's
+  // output is not used at all.
+  function renderNoteBodyHtml(content) {
+    if (!content) return '';
+    if (typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
+      try {
+        return DOMPurify.sanitize(marked.parse(content), {
+          ADD_ATTR: ['class', 'id', 'data-note-guid'],
+          ADD_TAGS: ['div', 'a'],
+        });
+      } catch (err) {
+        console.warn('Markdown rendering failed; showing the note as plain text:', err);
+      }
+    }
+    return '<p class="text-muted render-fallback-notice">Formatting is unavailable; showing the note as written.</p>' +
+      '<pre class="render-fallback">' + escapeHtml(content) + '</pre>';
   }
 
   // ============================================
