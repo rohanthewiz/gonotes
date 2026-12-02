@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 
+	"gonotes/web/api"
+
 	"github.com/rohanthewiz/logger"
 	"github.com/rohanthewiz/rweb"
 )
@@ -42,8 +44,8 @@ const (
 	// TLSCertEnv and TLSKeyEnv, both set, serve HTTPS on the port instead
 	// of HTTP. Without them, put the server behind a reverse proxy that
 	// terminates TLS (see the README) before exposing it beyond your LAN.
-	TLSCertEnv = "GONOTES_TLS_CERT"
-	TLSKeyEnv  = "GONOTES_TLS_KEY"
+	TLSCertEnv = api.TLSCertEnv
+	TLSKeyEnv  = api.TLSKeyEnv
 )
 
 // defaultMaxBodyMB is rweb's 100 MB default cut to what a note needs. The

@@ -3340,6 +3340,15 @@
             This creates an invite token and packages all required settings.
           </p>
           <div class="form-group">
+            <label class="form-label" for="export-hub-url">Hub address spokes will use</label>
+            <input type="url" class="form-input" id="export-hub-url"
+                   value="${escapeHtml(defaultExportHubURL())}"
+                   placeholder="e.g. http://192.168.1.20:8444">
+            ${isLoopbackHost(location.hostname) ? `<p class="settings-description">
+              You are browsing this hub as ${escapeHtml(location.hostname)}, which other machines cannot
+              reach. Enter the address they use (its LAN IP or host name).</p>` : ''}
+          </div>
+          <div class="form-group">
             <label class="form-label" for="export-password">Confirm your password</label>
             <input type="password" class="form-input" id="export-password"
                    placeholder="Enter your login password" autocomplete="current-password">
@@ -3356,8 +3365,24 @@
     return html;
   }
 
-  // exportSpokeConfig sends the admin's password to the hub, which verifies
-  // it and returns a downloadable JSON file containing all spoke env vars.
+  // isLoopbackHost reports whether a host name is this machine only. The
+  // server makes the same check (isLoopbackHubURL) and warns on export.
+  function isLoopbackHost(host) {
+    host = (host || '').toLowerCase().replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || /^127\./.test(host);
+  }
+
+  // defaultExportHubURL is the hub address the export field starts with:
+  // this page's origin, unless that is a loopback address, which would point
+  // a spoke on another machine at itself (N-086). Then the field starts
+  // empty and the admin types the address other machines use.
+  function defaultExportHubURL() {
+    return isLoopbackHost(location.hostname) ? '' : location.origin;
+  }
+
+  // exportSpokeConfig sends the admin's password (and the hub address, when
+  // given) to the hub, which verifies the password and returns a
+  // downloadable JSON file containing all spoke env vars.
   window.app.exportSpokeConfig = async function() {
     const passwordInput = document.getElementById('export-password');
     const password = passwordInput ? passwordInput.value : '';
@@ -3365,6 +3390,8 @@
       showToast('Please enter your password', 'warning');
       return;
     }
+    const hubInput = document.getElementById('export-hub-url');
+    const hubURL = hubInput ? hubInput.value.trim() : '';
 
     const token = localStorage.getItem('token');
     try {
@@ -3374,7 +3401,7 @@
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ password })
+        body: JSON.stringify(hubURL ? { password, hub_url: hubURL } : { password })
       });
 
       if (!response.ok) {
@@ -3398,7 +3425,14 @@
       a.remove();
       window.URL.revokeObjectURL(url);
 
-      showToast('Spoke config exported successfully', 'success');
+      // The hub warns when the address in the file is a loopback one; say
+      // so instead of the plain success, and keep the panel open to redo it.
+      const warning = response.headers.get('X-Hub-URL-Warning');
+      if (warning) {
+        showToast(warning, 'warning');
+        return;
+      }
+      showToast('Spoke config exported for ' + (response.headers.get('X-Hub-URL') || 'this hub'), 'success');
       window.app.closeSettingsPanel();
     } catch (err) {
       console.error('Export error:', err);

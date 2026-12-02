@@ -4,8 +4,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"gonotes/models"
@@ -61,9 +64,13 @@ func ExportSpokeConfig(ctx rweb.Context) error {
 		return writeError(ctx, http.StatusUnauthorized, "authentication required")
 	}
 
-	// Parse the password from the request body
+	// Parse the password (and, optionally, the hub address) from the body.
 	var req struct {
 		Password string `json:"password"`
+		// HubURL is the address spokes should use for this hub. Optional:
+		// without it the address the admin's browser used is taken, which
+		// is wrong whenever that was localhost (N-086).
+		HubURL string `json:"hub_url"`
 	}
 	if err := json.Unmarshal(ctx.Request().Body(), &req); err != nil {
 		return writeError(ctx, http.StatusBadRequest, "invalid request body")
@@ -93,9 +100,24 @@ func ExportSpokeConfig(ctx rweb.Context) error {
 		return writeError(ctx, http.StatusInternalServerError, "failed to create invite token")
 	}
 
-	// Build the hub URL from the incoming request headers.
-	// Behind a reverse proxy, X-Forwarded-Proto and Host should be set.
+	// The hub URL: the admin's, when given, else built from the request
+	// headers (behind a reverse proxy, X-Forwarded-Proto and Host should be
+	// set). A loopback address is exported as asked, with a warning the UI
+	// shows: a spoke on another machine would be pointed at itself.
 	hubURL := determineHubURL(ctx)
+	if strings.TrimSpace(req.HubURL) != "" {
+		explicit, err := normalizeHubURL(req.HubURL)
+		if err != nil {
+			return writeError(ctx, http.StatusBadRequest, err.Error())
+		}
+		hubURL = explicit
+	}
+	if isLoopbackHubURL(hubURL) {
+		ctx.Response().SetHeader("X-Hub-URL-Warning",
+			"The exported hub address ("+hubURL+") is this machine's loopback address; a spoke on another "+
+				"machine would try to reach itself. Export again with the address other machines use.")
+	}
+	ctx.Response().SetHeader("X-Hub-URL", hubURL)
 
 	// Build the export config with base64-encoded password
 	exportCfg := SpokeExportConfig{
@@ -133,10 +155,51 @@ func determineHubURL(ctx rweb.Context) string {
 	scheme := ctx.Request().Header("X-Forwarded-Proto")
 	if scheme == "" {
 		scheme = "http"
+		// Serving TLS itself (GONOTES_TLS_CERT/KEY): the browser came in
+		// over https, and spokes must too.
+		if os.Getenv(TLSCertEnv) != "" && os.Getenv(TLSKeyEnv) != "" {
+			scheme = "https"
+		}
 	}
 	host := ctx.Request().Header("Host")
 	if host == "" {
 		host = ctx.Request().Header("X-Forwarded-Host")
 	}
 	return scheme + "://" + host
+}
+
+// TLSCertEnv and TLSKeyEnv, both set, make the server serve HTTPS (see
+// web.ServerOptions, which reads them). Here so the export can tell.
+const (
+	TLSCertEnv = "GONOTES_TLS_CERT"
+	TLSKeyEnv  = "GONOTES_TLS_KEY"
+)
+
+// normalizeHubURL checks an admin-supplied hub address and reduces it to the
+// base URL spokes prefix API paths with: http or https, a host, no path,
+// query or fragment.
+func normalizeHubURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", serr.New("hub_url must be an http:// or https:// address, like http://192.168.1.20:8444")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", serr.New("hub_url must be the hub's base address, with no path")
+	}
+	return u.Scheme + "://" + u.Host, nil
+}
+
+// isLoopbackHubURL reports whether a hub URL names this machine only:
+// localhost or a loopback IP.
+func isLoopbackHubURL(hubURL string) bool {
+	u, err := url.Parse(hubURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

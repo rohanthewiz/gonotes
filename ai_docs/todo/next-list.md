@@ -161,7 +161,8 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   arrow navigation; every toast, including the lease-lost warning, vanishes
   after 3s; Ctrl/Cmd+S works only with focus in an input and can send
   concurrent saves; links in a rendered note open in the same tab and
-  replace the app.
+  replace the app. A long toast does not wrap and runs off the right edge
+  (seen with N-086's loopback warning).
 
 - **N-083** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Summarize failures reach the user as "exit status 1" (the handler returns
@@ -184,12 +185,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   that moment while the hub remembers what it delivered since, so check
   whether a restored spoke converges (and what it needs if not) before
   anyone relies on it. Sets also sit on the same disk by default.
-
-- **N-086** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  Spoke setup round trip, what N-057 left: the exported `hub_url` is built
-  from the admin's `Host` header, so exporting while browsing the hub as
-  `localhost` yields a config that points the spoke at itself. Accept an
-  explicit `hub_url` in the export request and warn on a loopback host.
 
 - **N-087** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Small sync items: auto-mode backoff is measured from the last success, so
@@ -291,6 +286,21 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-086** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0014-n070-n086-n071-n072-server-hardening-assets` — The exported spoke config took
+  `hub_url` from the admin's `Host` header, so exporting while browsing as
+  localhost pointed the spoke at itself. Done:
+  - `POST /api/v1/admin/export-spoke-config` accepts `hub_url`
+    (`normalizeHubURL`: http/https, a host, no path; else 400); without
+    it the Host header is used as before, with `https` when the server
+    serves TLS itself. A loopback result (`isLoopbackHubURL`) is exported
+    with an `X-Hub-URL-Warning` header; `X-Hub-URL` names what went in.
+  - ⚙ Settings gains "Hub address spokes will use", prefilled with the
+    page's origin unless that is loopback (then empty, with a hint); the
+    warning shows as a toast and keeps the panel open. `app.js?v=23`.
+  Tests: `web/api/config_export_test.go`; headless Chrome over CDP (6
+  checks, screenshot). Seen on the way: a long toast does not wrap (N-082).
 
 - **N-070** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0014-n070-n086-n071-n072-server-hardening-assets` — Server hardening for a hub

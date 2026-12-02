@@ -150,7 +150,7 @@ func (p Page) renderBody(b *element.Builder) any {
 
 		// Application JavaScript (cache-bust version for development)
 		// app.js must load first — it exposes _internal for cats_subcats.js
-		b.Script("src", "/static/js/app.js?v=22").R(),
+		b.Script("src", "/static/js/app.js?v=23").R(),
 		b.Script("src", "/static/js/cats_subcats.js?v=6").R(),
 		b.Script("src", "/static/js/sync.js?v=7").R(),
 		b.Script("src", "/static/js/note_links.js?v=3").R(),
