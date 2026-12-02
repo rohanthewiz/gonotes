@@ -1,30 +1,36 @@
 package web
 
 import (
-	"embed"
-	"io"
 	"io/fs"
 	"net/http"
 	"strings"
+	"sync"
 
-	"github.com/rohanthewiz/logger"
+	"gonotes/web/static"
+
 	"github.com/rohanthewiz/rweb"
 )
 
-// Embed static directory files
+// SetupStaticFiles configures static file serving from the embedded UI
+// (package static).
 //
-//go:embed all:static
-var staticFiles embed.FS
-
-// SetupStaticFiles configures static file serving using embedded files
+// Caching (N-071):
+//
+//	/static/js/app.js?v=<its content hash>  → immutable, one year
+//	/static/js/app.js (or a stale ?v)       → no-cache + ETag: revalidated,
+//	                                          304 when unchanged
+//
+// Pages link every asset through static.URL, so the first form is what a
+// browser normally asks for; it changes exactly when the file does. The
+// second covers files nothing versions: Monaco's loader fetches its own
+// modules by bare path. Those used to get a one-year max-age on the
+// assumption that vendored files never change in place, but a re-vendor
+// does exactly that, and browsers would have kept the old editor for a
+// year.
+//
+// Text assets are sent gzipped to clients that accept it, compressed once
+// per file and kept (the files cannot change while the process runs).
 func SetupStaticFiles(s *rweb.Server) {
-	// Get the static subdirectory from embedded files
-	staticFS, err := fs.Sub(staticFiles, "static")
-	if err != nil {
-		logger.LogErr(err, "failed to get static subdirectory")
-		return
-	}
-
 	// Serve /favicon.ico as an inline SVG so no separate icon file is needed
 	const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500"><rect width="500" height="500" rx="60" fill="#6b9f7b"/><text x="250" y="310" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-weight="800" font-size="240" fill="white" text-anchor="middle" letter-spacing="-12">GN</text><rect x="175" y="370" width="150" height="26" rx="13" fill="white" fill-opacity=".85"/></svg>`
 
@@ -35,55 +41,83 @@ func SetupStaticFiles(s *rweb.Server) {
 	})
 
 	// Serve static files at /static/ path
-	s.Get("/static/*", func(c rweb.Context) error {
-		// Strip /static/ prefix and serve from embedded FS
-		path := c.Request().Path()[8:] // Remove "/static/" prefix
+	s.Get("/static/*", serveStatic)
+}
 
-		// Open and serve the file
-		file, err := staticFS.Open(path)
-		if err != nil {
-			c.SetStatus(http.StatusNotFound)
-			return nil
+// serveStatic answers one /static/ request; see SetupStaticFiles.
+func serveStatic(c rweb.Context) error {
+	path := strings.TrimPrefix(c.Request().Path(), "/static/")
+
+	content, err := fs.ReadFile(static.FS, path)
+	if err != nil {
+		// Missing, or a directory (ReadFile refuses those).
+		c.SetStatus(http.StatusNotFound)
+		return nil
+	}
+
+	if contentType := getContentType(path); contentType != "" {
+		c.Response().SetHeader("Content-Type", contentType)
+	}
+
+	hash := static.Hash(path)
+	etag := `"` + hash + `"`
+	c.Response().SetHeader("ETag", etag)
+	c.Response().SetHeader("Vary", "Accept-Encoding")
+	if c.Request().QueryParam("v") == hash {
+		c.Response().SetHeader("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		c.Response().SetHeader("Cache-Control", "no-cache")
+	}
+	if inm := c.Request().Header("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+		c.SetStatus(http.StatusNotModified)
+		return nil
+	}
+
+	if acceptsGzip(c) && compressible(path) && len(content) >= gzipMinBytes {
+		if gz := gzippedStatic(path, content); gz != nil {
+			c.Response().SetHeader("Content-Encoding", "gzip")
+			return c.Bytes(gz)
 		}
-		defer file.Close()
+	}
+	return c.Bytes(content)
+}
 
-		// Check if it's a directory
-		stat, err := file.Stat()
-		if err != nil {
-			c.SetStatus(http.StatusInternalServerError)
-			return nil
+// gzippedStaticCache holds each compressed file, keyed by path: the files
+// are embedded, so compressing one more than once would be wasted work.
+var gzippedStaticCache sync.Map // path → []byte
+
+func gzippedStatic(path string, content []byte) []byte {
+	if gz, ok := gzippedStaticCache.Load(path); ok {
+		return gz.([]byte)
+	}
+	gz := gzipBytes(content)
+	if gz != nil {
+		gzippedStaticCache.Store(path, gz)
+	}
+	return gz
+}
+
+// etagMatches reports whether an If-None-Match header names etag (or is *).
+// Weak validators (W/"…") compare equal for this purpose, as RFC 9110 says
+// they do for If-None-Match.
+func etagMatches(header, etag string) bool {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimPrefix(strings.TrimSpace(part), "W/")
+		if part == "*" || part == etag {
+			return true
 		}
+	}
+	return false
+}
 
-		// fmt.Printf("**-> file stat %#v\n", stat)
-
-		if stat.IsDir() {
-			c.SetStatus(http.StatusNotFound)
-			return nil
+// compressible reports whether a static file is text worth gzipping.
+func compressible(path string) bool {
+	for _, ext := range []string{".js", ".css", ".json", ".html", ".svg", ".map", ".txt", ".ttf"} {
+		if strings.HasSuffix(path, ext) {
+			return true
 		}
-
-		// Set appropriate content type based on file extension
-		contentType := getContentType(path)
-		if contentType != "" {
-			c.Response().SetHeader("Content-Type", contentType)
-		}
-
-		// Set cache headers for static assets
-		if isAsset(path) {
-			c.Response().SetHeader("Cache-Control", "public, max-age=31536000") // 1 year
-		} else {
-			c.Response().SetHeader("Cache-Control", "public, max-age=3600") // 1 hour
-		}
-
-		// Read file content
-		content, err := io.ReadAll(file)
-		if err != nil {
-			c.SetStatus(http.StatusInternalServerError)
-			return nil
-		}
-
-		// Serve the file content
-		return c.Bytes(content)
-	})
+	}
+	return false
 }
 
 // getContentType returns the content type based on file extension
@@ -112,18 +146,4 @@ func getContentType(path string) string {
 	default:
 		return ""
 	}
-}
-
-// isAsset checks if the path is a cacheable asset.
-// Paths arrive with the "/static/" prefix already stripped, so vendored files
-// look like "vendor/monaco/vs/loader.js" — hence the HasPrefix check alongside
-// the Contains check (which only matches "/vendor/" nested deeper in a path).
-// Vendored libraries are versioned in place (replaced wholesale on upgrade),
-// so the long max-age is safe.
-func isAsset(path string) bool {
-	return strings.HasPrefix(path, "vendor/") ||
-		strings.Contains(path, "/vendor/") ||
-		strings.HasSuffix(path, ".woff2") ||
-		strings.HasSuffix(path, ".woff") ||
-		strings.HasSuffix(path, ".ttf")
 }

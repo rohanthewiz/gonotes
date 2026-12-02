@@ -1,6 +1,10 @@
 package setup
 
-import "github.com/rohanthewiz/element"
+import (
+	"gonotes/web/static"
+
+	"github.com/rohanthewiz/element"
+)
 
 // Page renders the spoke setup screen — a standalone page (like login) where
 // the user uploads a JSON config file exported from the hub admin. The config
@@ -33,7 +37,7 @@ func (p Page) renderHead(b *element.Builder) any {
 		b.Title().T(p.Title),
 		// Inline theme init — runs before CSS to prevent flash of wrong theme
 		b.Script().T(`(function(){var t=localStorage.getItem('gonotes-theme')||'dark-green';document.documentElement.setAttribute('data-theme',t);})()`),
-		b.Link("rel", "stylesheet", "href", "/static/css/app.css?v=4"),
+		b.Link("rel", "stylesheet", "href", static.URL("css/app.css")),
 	)
 }
 
@@ -80,6 +84,6 @@ func (p Page) renderBody(b *element.Builder) any {
 		b.Div("class", "toast-container", "id", "toast-container").R(),
 
 		// Setup JavaScript
-		b.Script("src", "/static/js/setup.js?v=2").R(),
+		b.Script("src", static.URL("js/setup.js")).R(),
 	)
 }

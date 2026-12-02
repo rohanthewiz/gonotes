@@ -1,6 +1,10 @@
 package auth
 
-import "github.com/rohanthewiz/element"
+import (
+	"gonotes/web/static"
+
+	"github.com/rohanthewiz/element"
+)
 
 // LoginPage represents the login page
 type LoginPage struct {
@@ -33,7 +37,7 @@ func (p LoginPage) renderHead(b *element.Builder) any {
 		b.Title().T(p.Title),
 		// Inline theme init — runs before CSS to prevent flash of wrong theme
 		b.Script().T(`(function(){var t=localStorage.getItem('gonotes-theme')||'dark-green';document.documentElement.setAttribute('data-theme',t);})()`),
-		b.Link("rel", "stylesheet", "href", "/static/css/app.css?v=4"),
+		b.Link("rel", "stylesheet", "href", static.URL("css/app.css")),
 	)
 }
 
@@ -83,6 +87,6 @@ func (p LoginPage) renderBody(b *element.Builder) any {
 		),
 
 		// Auth JavaScript
-		b.Script("src", "/static/js/auth.js").R(),
+		b.Script("src", static.URL("js/auth.js")).R(),
 	)
 }

@@ -21,6 +21,7 @@ func NewServer(port string) *rweb.Server {
 	// Apply middleware
 	s.Use(rweb.RequestInfo)          // Logs request info
 	s.Use(DrainMiddleware)           // Counts requests in flight; 503 once shutdown begins
+	s.Use(GzipMiddleware)            // Compresses large text responses (gzip.go)
 	s.Use(CorsMiddleware)            // Custom CORS middleware
 	s.Use(JWTAuthMiddleware)         // JWT token validation and user context
 	s.Use(SecurityHeadersMiddleware) // Security headers
@@ -96,6 +97,7 @@ func NewTestServer(opts rweb.ServerOptions) *rweb.Server {
 	// Apply the same middleware as production server
 	s.Use(rweb.RequestInfo)
 	s.Use(DrainMiddleware)
+	s.Use(GzipMiddleware)
 	s.Use(CorsMiddleware)
 	s.Use(JWTAuthMiddleware)
 	s.Use(SecurityHeadersMiddleware)

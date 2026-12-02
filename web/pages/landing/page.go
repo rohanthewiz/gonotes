@@ -3,6 +3,7 @@ package landing
 import (
 	"github.com/rohanthewiz/cats/buildbadge"
 	"github.com/rohanthewiz/element"
+	"gonotes/web/static"
 )
 
 // Page represents the main landing page with the three-pane layout
@@ -49,7 +50,7 @@ func (p Page) renderHead(b *element.Builder) any {
 		// Coming later at equal specificity is what lets app.css win.
 		b.Text(buildbadge.Head()),
 		// CSS
-		b.Link("rel", "stylesheet", "href", "/static/css/app.css?v=21"),
+		b.Link("rel", "stylesheet", "href", static.URL("css/app.css")),
 		// Highlight.js CSS theme - chosen based on current theme (default to dark)
 		b.Link("rel", "stylesheet", "id", "hljs-theme", "href", "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github-dark.min.css"),
 		// Update hljs theme link based on saved preference
@@ -150,15 +151,15 @@ func (p Page) renderBody(b *element.Builder) any {
 
 		// Application JavaScript (cache-bust version for development)
 		// app.js must load first — it exposes _internal for cats_subcats.js
-		b.Script("src", "/static/js/app.js?v=23").R(),
-		b.Script("src", "/static/js/cats_subcats.js?v=6").R(),
-		b.Script("src", "/static/js/sync.js?v=7").R(),
-		b.Script("src", "/static/js/note_links.js?v=3").R(),
-		b.Script("src", "/static/js/image_embed.js?v=2").R(),
-		b.Script("src", "/static/js/note_search.js?v=3").R(),
+		b.Script("src", static.URL("js/app.js")).R(),
+		b.Script("src", static.URL("js/cats_subcats.js")).R(),
+		b.Script("src", static.URL("js/sync.js")).R(),
+		b.Script("src", static.URL("js/note_links.js")).R(),
+		b.Script("src", static.URL("js/image_embed.js")).R(),
+		b.Script("src", static.URL("js/note_search.js")).R(),
 		// Advanced (SQL) query bar. Loads after app.js because it drives the
 		// note list through _internal, and its own state lives in state.advanced.
-		b.Script("src", "/static/js/advanced_search.js?v=2").R(),
+		b.Script("src", static.URL("js/advanced_search.js")).R(),
 		// Optional Monaco editor for the note body. This small module only wires
 		// up the toggle; the actual Monaco library (full build, complete
 		// monaco.editor API) is loaded lazily on first activation from the
@@ -166,10 +167,10 @@ func (p Page) renderBody(b *element.Builder) any {
 		// to the pinned CDN build. Refresh the vendored copy with
 		// scripts/vendor_monaco.sh. Loads after app.js/image_embed.js since
 		// it wraps their exposed hooks.
-		b.Script("src", "/static/js/monaco_editor.js?v=3").R(),
+		b.Script("src", static.URL("js/monaco_editor.js")).R(),
 		// Summarize buttons (toolbar + edit footer). Last, because it reaches
 		// into both app.js (_internal) and monaco_editor.js (the body sync it
 		// calls when the optional editor is active).
-		b.Script("src", "/static/js/summarize.js?v=3").R(),
+		b.Script("src", static.URL("js/summarize.js")).R(),
 	)
 }

@@ -61,16 +61,6 @@ code and has not been reproduced at runtime; re-check it when picking it up.
   restart, which discards the form. Refresh the token while active, and on
   a 401 during an edit ask for the password in place.
 
-- **N-071** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  Static assets are versioned by hand and it has drifted: `image_embed.js`
-  changed in `66c3670` and is still `?v=2`, `auth.js` and `setup.js` have no
-  version, the login page uses `app.css?v=4` against the landing page's
-  `v=19`. Assets are served `max-age=3600` with no ETag, uncompressed, so a
-  phone re-downloads about 400 KB every hour and can run stale JS for up to
-  an hour after an upgrade. Use the build commit (already available for the
-  build badge) as the version on every asset through one helper, serve
-  versioned assets `immutable`, and gzip text assets and large JSON.
-
 - **N-072** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
   The page needs five CDN scripts to render a note (marked, DOMPurify,
   highlight.js, mermaid; msgpack is gone as of N-056). `marked` is unpinned
@@ -286,6 +276,27 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-071** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0014-n070-n086-n071-n072-server-hardening-assets` — Static assets were versioned by
+  hand and had drifted, served `max-age=3600` with no ETag, uncompressed.
+  Done:
+  - **One helper:** `static.URL(path)` (new package `gonotes/web/static`,
+    which now owns the embed) links `/static/<path>?v=<first 10 hex of the
+    file's sha256>`. Every page uses it (16 links; landing, login,
+    register, setup). A content hash rather than the build commit, which
+    the item suggested: unchanged files stay cached across releases, and a
+    dirty development build cannot serve stale JS under the same commit.
+  - **Serving** (`web/static.go`): a matching `?v` is `immutable` for a
+    year; anything else (Monaco's bare vendor paths, a stale `?v`) is
+    `no-cache` with an ETag and answers 304. Vendor files used to get a
+    year's max-age on bare paths, which a re-vendor would have left stale.
+  - **Gzip:** static text compressed once per file and cached;
+    `GzipMiddleware` compresses dynamic text responses over 1 KB (the
+    note list with bodies, pull pages, HTML).
+  Tests: `web/static_test.go`. Headless Chrome over CDP (11 checks): every
+  asset on all four pages carries a hash, app.js arrives compressed, all
+  load, Monaco activates from the vendored copy, no console errors.
 
 - **N-086** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0014-n070-n086-n071-n072-server-hardening-assets` — The exported spoke config took
