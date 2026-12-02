@@ -36,7 +36,7 @@ with every item's premise re-checked against the code at `e0c2a39`.
 - Open, Validate and Roadmap stay in ID order. Edit an item's text in place
   when its premise changes; keep its ID and `raised`.
 
-**Next ID:** N-093
+**Next ID:** N-094
 
 ## Open
 
@@ -47,19 +47,6 @@ and are under Closed. The rest are in suggested order: data safety first,
 then performance, then usability.
 Unless an item says "confirmed", its premise was established by reading the
 code and has not been reproduced at runtime; re-check it when picking it up.
-
-- **N-068** · raised `2026-1118-1516-reliability-perf-usability-review` · value medium
-  A session that expires mid-edit loses the edit. Web: any 401, including
-  one from the 30s lease heartbeat or lock poll, clears the token and
-  navigates to `/login`; the 7-day token is never refreshed although
-  `/auth/refresh` exists; `checkAuth` also clears the token on a 5xx or a
-  network error. Since N-067 the redirect is no longer silent: a dirty form
-  raises the browser's leave-page prompt, and a non-private note's edit is
-  kept as a local draft and offered after signing back in; a private note's
-  edit is still lost on Leave. TUI over HTTP: a resumed session has no password to
-  re-login with, so after expiry every call fails and the advice is to
-  restart, which discards the form. Refresh the token while active, and on
-  a 401 during an edit ask for the password in place.
 
 - **N-074** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   Unsent-change queries use `id NOT IN (SELECT …)`, which bytdb evaluates as
@@ -191,6 +178,17 @@ here from Open by hand, keeping their ID and `raised`.
   Verified so far only in headless Chrome over CDP, with the summarizer and
   clipboard stubbed in the page.
 
+- **N-093** · raised `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` · value low
+  Hand check of N-068's sign-in-again prompts. Web, in real Chrome, Safari
+  and Firefox: let a session expire with a form open (or set an expired
+  token), then save: the "Signed out" dialog over the form, password
+  managers filling it, Enter to submit, the save landing after. TUI over
+  HTTP in a real terminal and in a cats pane, resumed from the cached
+  token (no password typed this run): after expiry the "Session ended"
+  prompt over the open form, the form intact behind it, esc and a later
+  retry. Verified so far by headless Chrome over CDP with minted tokens and
+  by model tests.
+
 ## Roadmap
 
 Wanted, but deliberately not next. Parked, not declined. Seeded empty: no
@@ -239,6 +237,31 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-068** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` — A session that expired mid-edit
+  lost the edit. Done:
+  - **Web** (`web/static/js/app.js`): an active tab (key or pointer input
+    in the last hour) renews a token over a day old through
+    `/auth/refresh` (`maybeRefreshToken`, every 10 minutes); a 401 from any
+    request opens a "Signed out" password dialog over the page
+    (`reauthenticate`, one for concurrent 401s) and the request is retried
+    after signing in; "Go to the sign-in page" is the way out. `checkAuth`
+    signs out only on a 401: a 5xx or network failure at load keeps the
+    token and retries, saying the server is unreachable.
+  - **TUI over HTTP** (`tui/store_http.go`, new `tui/reauth.go`): the store
+    renews a token over a day old before a request (looked at hourly);
+    a 401 it cannot recover silently (a resumed session holds no password)
+    calls `onExpired`, which posts `sessionExpiredMsg`; the root pushes a
+    masked password prompt over the current screen, once per burst, asks
+    again with the reason on failure, and esc closes it until the next
+    expiry. The 401 reason now says to sign in at the prompt, not restart.
+  Tests: `tui/reauth_test.go` (refresh, unrecoverable expiry reported and
+  recoverable one not, the prompt's lifecycle). Headless Chrome over CDP
+  (11 checks, tokens minted with the scratch server's key): refresh of a
+  day-old token, expiry mid-edit keeps the text and the save lands after
+  signing in, a wrong password keeps the dialog, `/auth/me` blocked at load
+  keeps the page. Hand checks: N-093.
 
 - **N-077** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0032-n076-n073-n077-n068-web-list-render-session` — Rendered note content had more

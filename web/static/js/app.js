@@ -318,9 +318,12 @@
   // still logs and still throws, so the caller keeps the error and its
   // server-supplied message for that summary.
   async function apiRequest(endpoint, options = {}) {
-    // `quiet` is ours, not fetch's, so it is peeled off before the options reach
-    // fetch rather than riding along as an unknown RequestInit key.
-    const { quiet = false, ...fetchOptions } = options;
+    // `quiet`, `noReauth` and `_retried` are ours, not fetch's, so they are
+    // peeled off before the options reach fetch rather than riding along as
+    // unknown RequestInit keys. The originals are kept for a retry after
+    // signing in again.
+    const original = options;
+    const { quiet = false, noReauth = false, _retried = false, ...fetchOptions } = options;
     options = fetchOptions;
     const token = getAuthToken();
     const headers = {
@@ -373,11 +376,21 @@
       const data = await response.json();
 
       if (!response.ok) {
-        if (response.status === 401) {
-          // Token expired or invalid
-          clearAuthToken();
-          window.location.href = '/login';
-          return null;
+        if (response.status === 401 && !endpoint.startsWith('/auth/login')) {
+          // The session ended (token expired, or its account changed). This
+          // used to clear the token and navigate to /login from ANY request,
+          // the 30s lease heartbeat included, which threw away an open edit
+          // (N-068). Now the user is asked for their password over whatever
+          // is on screen, and the request is made again once they have
+          // signed in. checkAuth opts out (noReauth): at page load there is
+          // nothing on screen to keep, and it sends the user to /login.
+          const err = new Error('Your session has ended; sign in again');
+          err.status = 401;
+          if (noReauth || _retried) throw err;
+          if (await reauthenticate()) {
+            return apiRequest(endpoint, { ...original, _retried: true });
+          }
+          throw err;
         }
         const err = new Error(data.error || 'Request failed');
         // The status lets a caller tell an expected refusal (a 404 for a link
@@ -1177,6 +1190,11 @@
   // Authentication Functions
   // ============================================
 
+  // checkAuth confirms the stored token at page load. Only a 401 signs the
+  // page out. A 5xx or a network failure used to clear the token as well
+  // (N-068), so a server restarting under an open tab sent its user to the
+  // sign-in page with a perfectly good session; now the page waits for the
+  // server, saying so, and carries on when it answers.
   async function checkAuth() {
     const token = getAuthToken();
     if (!token) {
@@ -1184,19 +1202,152 @@
       return false;
     }
 
-    try {
-      const response = await apiRequest('/auth/me');
-      if (response && response.data) {
-        state.user = response.data;
-        updateUserDisplay();
-        return true;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await apiRequest('/auth/me', { quiet: true, noReauth: true });
+        if (response && response.data) {
+          state.user = response.data;
+          updateUserDisplay();
+          return true;
+        }
+        return false;
+      } catch (error) {
+        if (error.status === 401) {
+          clearAuthToken();
+          window.location.href = '/login';
+          return false;
+        }
+        if (attempt === 0) showToast('Cannot reach the GoNotes server; retrying…', 'error');
+        updateSyncStatus('error', 'Server unreachable');
+        await new Promise(r => setTimeout(r, Math.min(30000, 2000 * (attempt + 1))));
       }
-    } catch (error) {
-      clearAuthToken();
-      window.location.href = '/login';
-      return false;
     }
-    return false;
+  }
+
+  // ============================================
+  // Session: refresh while active, sign in again in place
+  // ============================================
+  //
+  // A session token lasts TokenExpirationHours (7 days) from when it was
+  // issued, and /auth/refresh, which issues a new one for a still-valid
+  // token, was never called. So a tab in daily use signed its user out on day
+  // seven, mid-edit or not. Now:
+  //
+  //   active use ──► token over a day old ──► POST /auth/refresh (new 7 days)
+  //   a 401 anyway ──► reauthenticate(): password dialog over the page,
+  //                    the failed request retried after signing in
+  //
+  // "Active" is a key or pointer press in the last hour, so a tab left open
+  // and untouched still expires a week after it was last used.
+  const REFRESH_AFTER_MS = 24 * 3600 * 1000;   // refresh tokens older than this
+  const ACTIVE_WINDOW_MS = 3600 * 1000;        // "active" means input this recently
+  const REFRESH_CHECK_MS = 10 * 60 * 1000;     // how often to look
+  let lastActivity = Date.now();
+  ['keydown', 'pointerdown'].forEach(ev =>
+    document.addEventListener(ev, () => { lastActivity = Date.now(); }, { capture: true, passive: true }));
+
+  // tokenTimes reads iat/exp (ms) from a JWT's payload without verifying it:
+  // the server verifies; this only decides when to ask for a fresh one.
+  function tokenTimes(token) {
+    try {
+      const payload = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+      return { iat: (payload.iat || 0) * 1000, exp: (payload.exp || 0) * 1000 };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function maybeRefreshToken() {
+    const token = getAuthToken();
+    const t = token && tokenTimes(token);
+    if (!t || Date.now() - lastActivity > ACTIVE_WINDOW_MS) return;
+    if (Date.now() - t.iat < REFRESH_AFTER_MS || Date.now() >= t.exp) return;
+    try {
+      // Plain fetch, not apiRequest: a refusal here is not worth a dialog;
+      // the next real request meets the 401 and asks.
+      const resp = await fetch(`${API_BASE}/auth/refresh`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${token}` }
+      });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data && data.data && data.data.token && getAuthToken() === token) {
+        setAuthToken(data.data.token);
+      }
+    } catch (e) {
+      // Unreachable: try again on the next check.
+    }
+  }
+  setInterval(maybeRefreshToken, REFRESH_CHECK_MS);
+
+  // reauthenticate asks for the password over the page and resolves true once
+  // the user has signed in again (the new token stored), false if they chose
+  // the sign-in page instead. Concurrent 401s share one dialog.
+  let reauthPromise = null;
+  function reauthenticate() {
+    if (reauthPromise) return reauthPromise;
+    reauthPromise = new Promise(resolve => {
+      const username = (state.user && state.user.username) || '';
+      const overlay = document.createElement('div');
+      overlay.className = 'reauth-overlay';
+      overlay.innerHTML = `
+        <form class="reauth-dialog" autocomplete="on">
+          <h3>Signed out</h3>
+          <p>Your session has ended. Sign in again to carry on; what you have open stays as it is.</p>
+          <input type="text" class="form-input" name="username" autocomplete="username" readonly>
+          <input type="password" class="form-input" name="password" autocomplete="current-password" placeholder="Password" required>
+          <p class="reauth-error" role="alert"></p>
+          <div class="reauth-actions">
+            <button type="button" class="btn btn-secondary reauth-leave">Go to the sign-in page</button>
+            <button type="submit" class="btn btn-primary">Sign in</button>
+          </div>
+        </form>`;
+      const form = overlay.querySelector('form');
+      const errEl = overlay.querySelector('.reauth-error');
+      form.elements.username.value = username;
+      if (!username) form.elements.username.removeAttribute('readonly');
+      document.body.appendChild(overlay);
+      (username ? form.elements.password : form.elements.username).focus();
+
+      const finish = (ok) => {
+        overlay.remove();
+        reauthPromise = null;
+        resolve(ok);
+      };
+      overlay.querySelector('.reauth-leave').addEventListener('click', () => {
+        finish(false);
+        // beforeunload still asks about a dirty form, and pagehide keeps its
+        // draft (non-private notes), as for any other way of leaving.
+        window.location.href = '/login';
+      });
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        errEl.textContent = '';
+        const submit = form.querySelector('button[type=submit]');
+        submit.disabled = true;
+        try {
+          const resp = await fetch(`${API_BASE}/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: form.elements.username.value, password: form.elements.password.value })
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data.data && data.data.token) {
+            setAuthToken(data.data.token);
+            if (data.data.user) { state.user = data.data.user; updateUserDisplay(); }
+            showToast('Signed in again', 'success');
+            finish(true);
+            return;
+          }
+          errEl.textContent = data.error || 'Sign-in failed';
+        } catch (err) {
+          errEl.textContent = 'Cannot reach the GoNotes server';
+        }
+        submit.disabled = false;
+        form.elements.password.select();
+      });
+    });
+    return reauthPromise;
   }
 
   function updateUserDisplay() {
@@ -3935,6 +4086,8 @@
     state,
     apiRequest,
     jsArg,
+    maybeRefreshToken,
+    reauthenticate,
     notesChanged,
     setUnsyncedChipVisible,
     showToast,

@@ -143,6 +143,9 @@ type promptScreen struct {
 	title    string
 	input    textinput.Model
 	onSubmit func(value string) tea.Cmd
+	// onCancel, when set, runs after esc pops the prompt (the session-ended
+	// prompt uses it to let the root ask again later; see reauth.go).
+	onCancel func() tea.Cmd
 }
 
 func newPromptScreen(sess *session, title string, onSubmit func(string) tea.Cmd) *promptScreen {
@@ -186,6 +189,9 @@ func (s *promptScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			}
 			return s, tea.Sequence(pop(false), s.onSubmit(value))
 		case key.Matches(k, keys.Back):
+			if s.onCancel != nil {
+				return s, tea.Sequence(pop(false), s.onCancel())
+			}
 			return s, pop(false)
 		}
 	}

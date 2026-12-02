@@ -3905,3 +3905,46 @@ mark.note-search-hit-current {
 .settings-panel-body .sync-control-row {
   margin-bottom: var(--spacing-md);
 }
+
+/* Signing in again over the page (N-068): above every modal, so it can
+   appear while one is open, and the page under it stays as it was. */
+.reauth-overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay-bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 3000;
+}
+
+.reauth-dialog {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-dark);
+  border-radius: 8px;
+  padding: 20px 24px;
+  width: min(92vw, 380px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.reauth-dialog h3 {
+  margin: 0;
+}
+
+.reauth-dialog p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+
+.reauth-error {
+  color: var(--danger);
+  min-height: 1.2em;
+}
+
+.reauth-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}

@@ -18,6 +18,7 @@ import (
 	"gonotes/models"
 	"gonotes/summarize"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 	"github.com/rohanthewiz/serr"
 )
@@ -46,6 +47,14 @@ type httpStore struct {
 	token    string
 	username string // remembered from the last successful login, for silent re-auth
 	password string
+
+	// refreshCheckedAt throttles maybeRefreshToken to one look an hour.
+	refreshCheckedAt time.Time
+	// onExpired is called when a 401 could not be recovered silently (a
+	// resumed session holds no password). The TUI sets it to post
+	// sessionExpiredMsg, which asks for the password over the current
+	// screen instead of the user having to restart and lose it (N-068).
+	onExpired func()
 
 	// tokens are the note-lock bearer tokens this session holds, one per
 	// locked note. The store attaches the right one to each write by note id,
@@ -342,6 +351,7 @@ func (s *httpStore) requestH(method, path string, body, out any, headers map[str
 // which waits on a model — and keeps that call on the same auth, envelope and
 // re-login path as everything else rather than hand-rolling a second one.
 func (s *httpStore) requestHC(hc *http.Client, method, path string, body, out any, headers map[string]string) error {
+	s.maybeRefreshToken()
 	err := s.requestOnceHC(hc, method, path, body, out, headers)
 	var ae *apiError
 	if !asAPIError(err, &ae) || ae.status != http.StatusUnauthorized {
@@ -349,11 +359,72 @@ func (s *httpStore) requestHC(hc *http.Client, method, path string, body, out an
 	}
 
 	if relogErr := s.reauthenticate(); relogErr != nil {
-		// Report the original 401, not the re-login failure: "unauthorized"
-		// is the accurate description of what happened to the user's action.
+		// Nothing to sign in again with (a resumed session keeps no password):
+		// tell the UI, which asks for it in place. The action itself still
+		// fails with the original 401, which is what happened to it.
+		s.mu.Lock()
+		notify := s.onExpired
+		s.mu.Unlock()
+		if notify != nil {
+			notify()
+		}
 		return err
 	}
 	return s.requestOnceHC(hc, method, path, body, out, headers)
+}
+
+// SetSessionExpiredHandler installs the callback for a 401 that could not be
+// recovered silently. See onExpired.
+func (s *httpStore) SetSessionExpiredHandler(fn func()) {
+	s.mu.Lock()
+	s.onExpired = fn
+	s.mu.Unlock()
+}
+
+// tokenRefreshAge is how old a token gets before a request in use renews it.
+// Tokens last models.TokenExpirationHours (7 days); /auth/refresh issues a
+// fresh one for a still-valid token, and was never called, so a TUI in daily
+// use was signed out a week after it signed in, and a resumed one, holding
+// no password, had to be restarted (N-068).
+const tokenRefreshAge = 24 * time.Hour
+
+// maybeRefreshToken renews the session token when it is over a day old,
+// looking at most once an hour. It runs before a request, so a TUI in use
+// stays signed in and one left idle expires a week after its last use.
+// Failures are ignored: the request that follows meets the 401 and the
+// usual recovery.
+func (s *httpStore) maybeRefreshToken() {
+	s.mu.Lock()
+	tok := s.token
+	due := tok != "" && time.Since(s.refreshCheckedAt) >= time.Hour
+	if due {
+		s.refreshCheckedAt = time.Now()
+	}
+	s.mu.Unlock()
+	if !due {
+		return
+	}
+
+	claims := &models.TokenClaims{}
+	if _, _, err := jwt.NewParser().ParseUnverified(tok, claims); err != nil ||
+		claims.IssuedAt == nil || claims.ExpiresAt == nil {
+		return
+	}
+	if time.Since(claims.IssuedAt.Time) < tokenRefreshAge || time.Now().After(claims.ExpiresAt.Time) {
+		return
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := s.requestOnce(http.MethodPost, "/api/v1/auth/refresh", nil, &out, nil); err != nil || out.Token == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.token == tok { // a login meanwhile wins
+		s.token = out.Token
+	}
+	s.mu.Unlock()
+	s.cacheToken(out.Token)
 }
 
 func (s *httpStore) requestOnce(method, path string, body, out any, headers map[string]string) error {

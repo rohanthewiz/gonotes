@@ -165,6 +165,11 @@ func Run(st Store, mode Mode) error {
 
 	p := tea.NewProgram(m)
 	cs.send = p.Send
+	// A session that ends and cannot be renewed silently asks for the
+	// password over the current screen (reauth.go).
+	if n, ok := st.(expiryNotifier); ok {
+		n.SetSessionExpiredHandler(func() { p.Send(sessionExpiredMsg{}) })
+	}
 
 	_, err := p.Run()
 
@@ -191,6 +196,10 @@ func Run(st Store, mode Mode) error {
 type appModel struct {
 	sess  *session
 	stack []screen
+
+	// reauthOpen is set while the session-ended password prompt is up (or
+	// being retried), so a burst of failing requests opens it once.
+	reauthOpen bool
 
 	statusText string
 	statusErr  bool
@@ -362,6 +371,28 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pushMsg:
 		m.stack = append(m.stack, msg.s)
 		return m, msg.s.Init()
+
+	case sessionExpiredMsg:
+		// Several requests can fail at once; one prompt answers them all.
+		// Before anyone has signed in there is nothing to keep, and the login
+		// screen is already the way in.
+		if m.reauthOpen || m.sess.user == nil {
+			return m, nil
+		}
+		m.reauthOpen = true
+		return m, push(newReauthScreen(m.sess, ""))
+
+	case reauthDoneMsg:
+		if msg.err != nil {
+			// The prompt popped itself on submit; ask again, with the reason.
+			return m, push(newReauthScreen(m.sess, errReason(msg.err)))
+		}
+		m.reauthOpen = false
+		return m, status("Signed in again — retry what failed")
+
+	case reauthDismissedMsg:
+		m.reauthOpen = false
+		return m, nil
 
 	case popMsg:
 		if len(m.stack) > 1 {

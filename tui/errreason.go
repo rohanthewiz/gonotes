@@ -41,7 +41,7 @@ func errReason(err error) string {
 		case ae.status == http.StatusUnauthorized:
 			// request() already retried once with fresh credentials, so a 401
 			// that reaches here means signing in again failed too.
-			return "not signed in (401) — restart the TUI to sign in again"
+			return "not signed in (401) — sign in again at the prompt, then retry"
 		case ae.status >= 500:
 			reason := "server error " + strconv.Itoa(ae.status)
 			if ae.message != "" {
