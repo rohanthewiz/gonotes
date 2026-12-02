@@ -48,14 +48,6 @@ then performance, then usability.
 Unless an item says "confirmed", its premise was established by reading the
 code and has not been reproduced at runtime; re-check it when picking it up.
 
-- **N-074** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
-  Unsent-change queries use `id NOT IN (SELECT …)`, which bytdb evaluates as
-  a linear walk of the subquery per outer row: cost grows as changes times
-  rows already marked for that peer. They run three times per status poll
-  (every 60s per tab and TUI) and six times per pull page. Fine at today's
-  log size; replace with a per-peer high-water mark or an anti-join before
-  the log reaches tens of thousands of rows. Not benchmarked.
-
 - **N-084** · raised `2026-1118-1516-reliability-perf-usability-review` · value low
   The follow-up flag does not sync. `is_flagged` has no fragment bit, flag
   toggles record no change, and sync apply keeps the local value, so a note
@@ -166,6 +158,23 @@ session doc marked an item as deferred, so move items here from Open by hand.
   has raised the default again. Raised in `2026-0818-1739-duplicate-note-dialog`.
 
 ## Closed
+
+- **N-074** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
+  2026-12-02, `2026-1202-0206-n074-unsent-antijoin` — Unsent-change queries were quadratic.
+  Confirmed and measured: bytdb runs the uncorrelated `NOT IN (SELECT …)`
+  once per statement but walks the materialised id list per outer row. On
+  one database, with all but 10 rows marked, a count took 8ms at 1,000 rows,
+  67ms at 4,000 and 1.0s at 16,000. Done: every unsent read is a LEFT JOIN
+  anti-join on the sync-peers primary key, one point get per change (2ms,
+  5ms, 19ms). The reads are `unsentNoteChanges` / `unsentCategoryChanges`,
+  used by `GetUnsentChangesForPeer`, `GetUnsentCategoryChangesForPeer`,
+  `CountUnsentChangesForPeer` and `GetPendingNote/CategoryChanges`. Not
+  a high-water mark: marks are not contiguous (a refused push change is held
+  unmarked behind newer marked ones; applied and compacted rows are marked
+  out of order). Tests: `models/sync_unsent_n074_test.go` (a mark for another
+  peer must not hide a change, across both databases and the owner filter;
+  it fails if the peer test moves out of the ON clause) and
+  `BenchmarkUnsentChangesForPeer`.
 
 - **N-087** · raised `2026-1118-1516-reliability-perf-usability-review` · closed
   2026-12-02, `2026-1202-0108-n082-n083-n087-web-keys-summarize-sync-backoff` — Small sync items. Done:
