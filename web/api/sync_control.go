@@ -167,6 +167,39 @@ func SyncControlSnooze(ctx rweb.Context) error {
 	return writeSuccess(ctx, http.StatusOK, client.GetStatus())
 }
 
+// SyncControlAttention handles GET /api/v1/sync/control/attention
+// Lists every item sync has parked as needing attention, oldest first:
+//
+//	{"items": [{"direction": "push", "entity_type": "note", "entity_guid": "...",
+//	            "title": "...", "note_id": 12, "reason": "...", "updated_at": "..."}, ...]}
+//
+// The status carries only the first few (status.attention), because every
+// open UI polls it every minute; this is the full list, read when someone
+// opens it to deal with the items. note_id is present only for a note that
+// exists here, and is what a UI opens it by. The list is wrapped in an object
+// rather than sent bare so it can gain fields without breaking clients.
+func SyncControlAttention(ctx rweb.Context) error {
+	userGUID := GetCurrentUserGUID(ctx)
+	if userGUID == "" {
+		return writeError(ctx, http.StatusUnauthorized, "authentication required")
+	}
+
+	client := models.GetSyncClient()
+	if client == nil {
+		return writeError(ctx, http.StatusServiceUnavailable, "sync is not configured")
+	}
+
+	items, err := client.AttentionItems()
+	if err != nil {
+		logger.LogErr(serr.Wrap(err, "failed to list sync items needing attention"), "sync control error")
+		return writeError(ctx, http.StatusInternalServerError, "failed to list items needing attention")
+	}
+	if items == nil {
+		items = []models.SyncIssue{} // an empty list, not null, for the JS
+	}
+	return writeSuccess(ctx, http.StatusOK, map[string]any{"items": items})
+}
+
 // SyncControlDismissAttention handles POST /api/v1/sync/control/attention/dismiss
 // Clears items sync has parked as needing attention (status.attention): the
 // changes that did not land and could not be repaired automatically.

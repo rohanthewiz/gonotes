@@ -73,13 +73,20 @@ const (
 const maxSyncAttempts = 3
 
 // SyncIssue is one item whose last change in one direction did not land.
-// Title is filled in for display (the note's title or category's name, empty
-// when the item no longer exists here) and is not stored.
+// Title and NoteID are filled in for display (withSyncIssueTitles) and are
+// not stored: Title is the note's title or category's name, and NoteID the
+// note's local id, the handle a UI opens it by. Both are empty when the item
+// no longer exists here, and NoteID is always zero for a category.
+//
+// NoteID is carried as well as the GUID because the TUI's store can fetch a
+// note only by id (Store.GetNoteByID; the API has no by-GUID read), and
+// resolving it here costs nothing: the title lookup already loads the note.
 type SyncIssue struct {
 	Direction  string    `json:"direction"`
 	EntityType string    `json:"entity_type"`
 	EntityGUID string    `json:"entity_guid"`
 	Title      string    `json:"title,omitempty"`
+	NoteID     int64     `json:"note_id,omitempty"`
 	State      string    `json:"state"`
 	Attempts   int       `json:"attempts"`
 	ChangeGUID string    `json:"change_guid,omitempty"`
@@ -198,15 +205,17 @@ func ListSyncIssues(peerID, direction, state string) ([]SyncIssue, error) {
 	return out, rows.Err()
 }
 
-// withSyncIssueTitles fills in each issue's Title from what is on disk. A
-// failed or empty lookup leaves it blank: a title is a courtesy for display,
-// and an item that no longer exists here has none.
+// withSyncIssueTitles fills in each issue's Title (and, for a note, NoteID)
+// from what is on disk. A failed or empty lookup leaves them blank: a title
+// is a courtesy for display, and an item that no longer exists here (never
+// created, or deleted since) has none and cannot be opened.
 func withSyncIssueTitles(issues []SyncIssue) []SyncIssue {
 	for i := range issues {
 		switch issues[i].EntityType {
 		case "note":
 			if n, err := GetNoteByGUID(issues[i].EntityGUID); err == nil && n != nil {
 				issues[i].Title = n.Title
+				issues[i].NoteID = n.ID
 			}
 		case "category":
 			if c, err := GetCategoryByGUID(issues[i].EntityGUID); err == nil && c != nil {
@@ -215,6 +224,35 @@ func withSyncIssueTitles(issues []SyncIssue) []SyncIssue {
 		}
 	}
 	return issues
+}
+
+// ListSyncAttention returns every item parked in the attention state for a
+// peer, oldest first, with titles and note ids filled in for display. It is
+// the full list behind the status's first few (SyncClientStatus.Attention):
+// the status is polled every minute by every open UI, so it stays capped, and
+// this is read only when someone opens the list to deal with it.
+//
+// An item parked in both directions appears twice, once per row, because the
+// two rows say different things (what was refused going out, what failed
+// coming in). Dismissing it clears both; see DismissSyncAttention.
+func ListSyncAttention(peerID string) ([]SyncIssue, error) {
+	issues, err := ListSyncIssues(peerID, "", SyncIssueAttention)
+	if err != nil {
+		return nil, err
+	}
+	return withSyncIssueTitles(issues), nil
+}
+
+// ParkSyncItemForTest parks an item for the installed sync client as if sync
+// had given up on it. Tests only, like ResetSyncClientForTest: the packages
+// that serve the attention list (web/api) test from outside models, and
+// reaching this state for real takes a scripted hub refusing an item through
+// every remedy, which models' own tests already cover. It does nothing when
+// no sync client is installed.
+func ParkSyncItemForTest(direction, entityType, entityGUID, reason string) {
+	if sc := GetSyncClient(); sc != nil {
+		setSyncAttention(sc.peerID, direction, entityType, entityGUID, "test-change", reason)
+	}
 }
 
 // DismissSyncAttention removes rows in the attention state: every one when

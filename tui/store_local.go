@@ -363,6 +363,25 @@ func (s *localStore) CompactChanges() (*models.CompactionResult, error) {
 	return client.Compact()
 }
 
+func (s *localStore) SyncAttention() ([]models.SyncIssue, error) {
+	client := models.GetSyncClient()
+	if client == nil {
+		return nil, errSyncNotConfigured
+	}
+	return client.AttentionItems()
+}
+
+func (s *localStore) DismissSyncAttention(entityType, entityGUID string) (*models.SyncClientStatus, error) {
+	client := models.GetSyncClient()
+	if client == nil {
+		return nil, errSyncNotConfigured
+	}
+	if _, err := client.DismissAttention(entityType, entityGUID); err != nil {
+		return nil, err
+	}
+	return client.GetStatus(), nil
+}
+
 // summarizeLocalTimeout bounds the model call made in this process. Matches the
 // server's ceiling (web/api/summarize.go) so the same paste behaves the same
 // way whichever store is under the TUI.

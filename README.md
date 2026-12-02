@@ -258,6 +258,22 @@ decision than as a timer. `GONOTES_SYNC_MODE=auto` is one line away for the
 setups — a hub-adjacent spoke, a headless box nobody watches — where the timer
 was the right answer all along.
 
+### Changes sync could not land
+
+Sync retries a change the hub refuses for now, and repairs one it refuses
+outright by resending the whole note. When even that is refused (or a change
+pulled from the hub cannot be saved and cannot be repaired), sync **parks** the
+item and stops trying. Parked items are shown wherever sync is:
+
+| Where | What |
+|---|---|
+| Web UI | A banner, "⚠ N items could not be synced", with **Review**. It shows whether or not a sync is due, auto mode included. Review opens the Sync tab of the ⚙ panel: each item with which way it failed, when, and why, an **Open** button for a note that is on this machine, and **Dismiss** (or **Dismiss all**) |
+| TUI | The status line says so (`S to review`); the sync dialog names the first few, and `a` there opens the full list: `enter` opens the note, `d` dismisses, `D` dismisses all (after a confirm) |
+
+Dismissing changes no note on either side; it only stops sync reporting the
+item, which is otherwise reported until the item syncs cleanly. The details are
+in the server log too.
+
 ### Compacting the change log
 
 Every edit appends a change row with a fragment describing what moved. Between
@@ -333,6 +349,8 @@ The spoke exposes six endpoints for UI integration (all require authentication):
 | `POST` | `/api/v1/sync/control/compact`  | Collapse the pending change log without syncing. Returns the compaction counts |
 | `GET`  | `/api/v1/sync/control/compact`  | Dry run of the above: the same counts, nothing written. The web banner shows it in the compact buttons' tooltips |
 | `POST`/`GET` | `/api/v1/sync/control/compact?note_guid=<guid>` | The same, for one note only: its pending changes collapse, everything else is left alone, and the counts are that note's. 404 for a note that doesn't exist or isn't yours |
+| `GET`  | `/api/v1/sync/control/attention` | Every item sync parked (see [Changes sync could not land](#changes-sync-could-not-land)), oldest first: `{"items": [{direction, entity_type, entity_guid, title, note_id, reason, updated_at, …}]}`. `title` and `note_id` are present only for an item on this machine. The status carries just the first 20 (`attention`) and the count (`needs_attention`) |
+| `POST` | `/api/v1/sync/control/attention/dismiss` | Clear one parked item, both directions of it: `{"entity_type": "note", "entity_guid": "…"}`, or `{}` for all. Naming only one of the two is a 400. Returns the status |
 
 ### Environment Variables Reference
 

@@ -362,3 +362,90 @@ func TestPullFromAnOlderHubSettlesATransientFailureAtOnce(t *testing.T) {
 		t.Errorf("status: pull retrying %d, attention %d; want 0, 1", st.PullRetrying, st.NeedsAttention)
 	}
 }
+
+// ----------------------------------------------------------------------------
+// The review list (N-088)
+// ----------------------------------------------------------------------------
+
+// AttentionItems is the whole parked list, past the status's cap, and only
+// the parked rows: a retry still in progress is not the user's to review. A
+// note that is here carries its title and local id (what a UI opens it by);
+// one that is not carries neither. Dismissing an item parked in both
+// directions clears both rows.
+func TestAttentionItemsListsEveryParkedItemWithItsNote(t *testing.T) {
+	if err := InitTestDB(t.TempDir()); err != nil {
+		t.Fatalf("init test db: %v", err)
+	}
+	t.Cleanup(func() { CloseDB() })
+	const peer = "review-spoke"
+	sc := &SyncClient{peerID: peer}
+
+	body := "eggs"
+	note, err := CreateNote(NoteInput{GUID: "review-here", Title: "Groceries", Body: &body}, "n088-user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSyncAttention(peer, SyncIssuePush, "note", "review-here", "c-push", "refused in full")
+	setSyncAttention(peer, SyncIssuePull, "note", "review-here", "c-pull", "body diff would not apply")
+	setSyncAttention(peer, SyncIssuePull, "note", "review-gone", "c-gone", "storage failure")
+	extra := maxRecordedRejections + 2
+	for i := range extra {
+		setSyncAttention(peer, SyncIssuePush, "category", "review-cat-"+strconv.Itoa(i), "c", "refused")
+	}
+	if _, err := recordSyncRetry(peer, SyncIssuePush, "note", "review-retrying", "c-retry", "busy"); err != nil {
+		t.Fatal(err)
+	}
+
+	items, err := sc.AttentionItems()
+	if err != nil {
+		t.Fatalf("AttentionItems: %v", err)
+	}
+	if want := 3 + extra; len(items) != want {
+		t.Fatalf("AttentionItems returned %d, want every parked row (%d)", len(items), want)
+	}
+	st := &SyncClientStatus{}
+	sc.addIssuesToStatus(st)
+	if st.NeedsAttention != len(items) || len(st.Attention) != maxRecordedRejections {
+		t.Errorf("status: %d parked, %d listed; want %d and the cap %d",
+			st.NeedsAttention, len(st.Attention), len(items), maxRecordedRejections)
+	}
+
+	var here, gone int
+	for _, is := range items {
+		if is.State != SyncIssueAttention || is.EntityGUID == "review-retrying" {
+			t.Errorf("a row that is not parked is listed: %+v", is)
+		}
+		switch is.EntityGUID {
+		case "review-here":
+			here++
+			if is.Title != "Groceries" || is.NoteID != note.ID {
+				t.Errorf("parked note here: title %q id %d, want %q %d", is.Title, is.NoteID, "Groceries", note.ID)
+			}
+		case "review-gone":
+			gone++
+			if is.Title != "" || is.NoteID != 0 {
+				t.Errorf("parked note not here: title %q id %d, want neither", is.Title, is.NoteID)
+			}
+		default:
+			if is.NoteID != 0 {
+				t.Errorf("a category carries a note id: %+v", is)
+			}
+		}
+	}
+	if here != 2 || gone != 1 {
+		t.Errorf("listed the note that is here %d times (want 2, once per direction) and the one that is not %d", here, gone)
+	}
+
+	if n, err := sc.DismissAttention("note", "review-here"); err != nil || n != 2 {
+		t.Fatalf("DismissAttention(both directions) = %d, %v; want 2", n, err)
+	}
+	items, _ = sc.AttentionItems()
+	for _, is := range items {
+		if is.EntityGUID == "review-here" {
+			t.Errorf("a dismissed item is still listed: %+v", is)
+		}
+	}
+	if got, _ := getSyncIssue(peer, SyncIssuePush, "note", "review-retrying"); got == nil {
+		t.Error("dismissing a parked item removed a retry still in progress")
+	}
+}

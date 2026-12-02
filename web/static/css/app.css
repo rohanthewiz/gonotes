@@ -3317,6 +3317,102 @@ mark.note-search-hit-current {
 }
 
 /* ============================================
+   "Could not be synced" — the Sync tab's list of parked items
+   ============================================
+   Items the hub sync client gave up on (see renderSyncAttention in
+   web/pages/landing/settings_panel.go and sync.js). One bordered card per
+   item: what it is, which way it failed and when, the reason, then Open and
+   Dismiss.
+
+   The block wears the banner's warning tint so the Review button visibly
+   leads to the thing it named. The reason is smaller and wraps anywhere:
+   it is a Go error chain, and the reader needs to skim
+   it, not copy it (it is in the server log too). Its height is capped so one
+   long chain cannot push the rest of the list off the panel. */
+.sync-attention {
+  margin-bottom: var(--spacing-lg);
+  padding: var(--spacing-md);
+  background: var(--warning-light);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-md);
+}
+
+/* Explicit, because a display rule anywhere on these would beat the UA's
+   [hidden] and leave an empty frame on every installation with no hub. */
+.sync-attention[hidden],
+.sync-attention-dismiss-all[hidden] {
+  display: none;
+}
+
+.sync-attention-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--spacing-md);
+}
+
+.sync-attention-heading {
+  font-weight: 600;
+  font-size: var(--font-size-sm);
+}
+
+.sync-attention-dismiss-all {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.sync-attention-hint {
+  margin: var(--spacing-xs) 0 var(--spacing-sm);
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.sync-attention-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-sm);
+  /* A long list scrolls inside the card rather than stretching the panel. */
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.sync-attention-item {
+  padding: var(--spacing-sm);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-sm);
+}
+
+.sync-attention-title {
+  font-weight: 600;
+  font-size: var(--font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.sync-attention-meta {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+}
+
+.sync-attention-reason {
+  margin-top: var(--spacing-xs);
+  font-size: var(--font-size-xs);
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+  max-height: 4.5em;
+  overflow-y: auto;
+}
+
+.sync-attention-actions {
+  display: flex;
+  gap: var(--spacing-sm);
+  margin-top: var(--spacing-sm);
+}
+
+/* ============================================
    Advanced Search — the SQL query bar
    ============================================
    A second search row, hidden until the toolbar's { } button opens it, plus

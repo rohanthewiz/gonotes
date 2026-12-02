@@ -297,8 +297,14 @@ receiver lacks, an update to an item it never got, an undecodable fragment); sto
 are retryable. The spoke sends `hold_after_refusal: true`, and the hub then refuses every later
 change to an item in the same push once one is refused, so a retried change can never land
 after its successors. Per-item state lives in the spoke's `sync_issues` table; parked items
-show in `GET /api/v1/sync/control/status` (`needs_attention`, `attention`) and are cleared by
-`POST /api/v1/sync/control/attention/dismiss`.
+show in `GET /api/v1/sync/control/status` (`needs_attention`, and the first 20 as `attention`),
+are listed in full by `GET /api/v1/sync/control/attention` (with each note's local `note_id`,
+the handle both UIs open it by), and are cleared by `POST /api/v1/sync/control/attention/dismiss`.
+
+Both UIs surface them whether or not a sync is due (in auto mode nothing ever is): the web
+banner's attention-only form with **Review**, which opens the list at the top of the settings
+panel's Sync tab (`renderSyncAttention`, `sync.js`), and the TUI's status line, whose `S` opens
+the sync dialog, where `a` pushes the list screen (`tui/sync_attention.go`).
 
 ### Acknowledged Pull Delivery
 

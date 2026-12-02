@@ -8,6 +8,8 @@ import "github.com/rohanthewiz/element"
 //	┌───────────────────────────────── × ┐
 //	│ [ Sync ] [ Settings ]              │  ← .settings-tabs (role=tablist)
 //	├────────────────────────────────────┤
+//	│ Could not be synced: …  [Dismiss]  │  ← #sync-attention (hub sync; hidden
+//	│                                    │     until something is parked)
 //	│ Auto-sync / Interval / Peer URL    │  ← #settings-tab-sync   (static)
 //	│ Sync Now, stats, conflicts         │
 //	│              — or —                │
@@ -65,6 +67,7 @@ func (s SettingsPanel) Render(b *element.Builder) any {
 // moved to the FilterBar instead.
 func (s SettingsPanel) renderSyncTab(b *element.Builder) any {
 	return b.Div("class", "settings-tab-pane", "id", "settings-tab-sync", "role", "tabpanel").R(
+		s.renderSyncAttention(b),
 		// Auto-sync toggle row
 		b.Div("class", "sync-control-row").R(
 			b.SpanClass("sync-control-label").T("Auto-sync"),
@@ -113,5 +116,38 @@ func (s SettingsPanel) renderSyncTab(b *element.Builder) any {
 				b.Button("class", "btn-link text-warning", "onclick", "app.showConflicts()").T("Resolve"),
 			),
 		),
+	)
+}
+
+// renderSyncAttention is the list of items the hub sync client gave up on
+// (changes that did not land and could not be repaired; see
+// models/sync_issues.go), with each one's reason, a way to open the note, and
+// Dismiss. Only the empty frame is rendered here; sync.js fills
+// #sync-attention-list from GET /api/v1/sync/control/attention when this tab
+// is shown or the sync banner's Review is clicked, and keeps it hidden while
+// nothing is parked (including on every installation with no hub).
+//
+// Design choices:
+//
+//   - It sits at the TOP of the Sync tab, above the browser-peer controls,
+//     because it is the one thing on the tab that asks something of the user,
+//     and the banner's Review button lands the user here to read it.
+//   - Static frame, dynamic rows, for the same reason as the controls below:
+//     sync.js binds by id, and the panel is never rebuilt by innerHTML.
+//   - "Dismiss all" is a link-style button rather than a primary one. It is
+//     the answer that throws the list away, so it should not be the thing the
+//     eye lands on first; sync.js also asks before doing it.
+func (s SettingsPanel) renderSyncAttention(b *element.Builder) any {
+	return b.Div("class", "sync-attention", "id", "sync-attention", "hidden", "hidden",
+		"aria-labelledby", "sync-attention-heading").R(
+		b.DivClass("sync-attention-header").R(
+			b.Span("class", "sync-attention-heading", "id", "sync-attention-heading").T("Could not be synced"),
+			b.Button("type", "button", "class", "btn-link sync-attention-dismiss-all",
+				"id", "sync-attention-dismiss-all", "onclick", "app.dismissSyncAttention()").T("Dismiss all"),
+		),
+		b.PClass("sync-attention-hint").T(
+			"Sync stopped trying these. Open a note to check it, then dismiss it. "+
+				"Dismissing changes nothing in your notes."),
+		b.Ul("class", "sync-attention-list", "id", "sync-attention-list").R(),
 	)
 }

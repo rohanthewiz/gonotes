@@ -74,14 +74,39 @@ func (s *syncState) pending() int {
 	return s.status.Pending
 }
 
+// needsAttention is how many items sync parked for a person (it gave up
+// landing them). Zero when sync is not configured.
+func (s *syncState) needsAttention() int {
+	if !s.configured() {
+		return 0
+	}
+	return s.status.NeedsAttention
+}
+
 // banner is the one line the browse list shows about sync, or "" when there is
 // nothing worth saying. It leads with the count because that is the part that
 // answers "does this matter to me right now".
+//
+// Two conditions raise it, in this order:
+//
+//	due              the overdue summary (which names parked items too),
+//	                 and the key that syncs
+//	parked items     only what did not land, and the key that reviews it
+//
+// The second exists because a parked item is not tied to the clock. In auto
+// mode nothing is ever "due", and in prompt mode a sync that has just run
+// leaves the clock quiet for hours; either way, an item that sync gave up on
+// would otherwise go unmentioned until the next prompt, which in auto mode
+// is never. It stays up until the item syncs or is dismissed, which is the
+// point: dismissing is how a person says "seen it".
 func (s *syncState) banner() string {
-	if !s.due() {
-		return ""
+	if s.due() {
+		return "⟲ " + s.overdueSummary() + " — " + keys.Sync.Help().Key + " to sync"
 	}
-	return "⟲ " + s.overdueSummary() + " — " + keys.Sync.Help().Key + " to sync"
+	if s.needsAttention() > 0 {
+		return "⚠ " + attentionPhrase(s.status) + " — " + keys.Sync.Help().Key + " to review"
+	}
+	return ""
 }
 
 // overdueSummary phrases the state in the two terms a person actually holds:
@@ -129,14 +154,22 @@ func syncProblems(st *models.SyncClientStatus) []string {
 	if n := st.PullRetrying; n > 0 {
 		parts = append(parts, plural(n, "change", "changes")+" from the hub could not be saved and will be pulled again")
 	}
-	if n := st.NeedsAttention; n > 0 {
-		if n == 1 && len(st.Attention) == 1 && st.Attention[0].Title != "" {
-			parts = append(parts, strconv.Quote(st.Attention[0].Title)+" could not be synced")
-		} else {
-			parts = append(parts, plural(n, "item", "items")+" could not be synced")
-		}
+	if st.NeedsAttention > 0 {
+		parts = append(parts, attentionPhrase(st))
 	}
 	return parts
+}
+
+// attentionPhrase words the parked items for a sentence: the one item by its
+// title when that is all there is and it has one, otherwise a count. Shared
+// by the summaries above and the banner's attention-only form, so the two
+// cannot describe the same state in different words.
+func attentionPhrase(st *models.SyncClientStatus) string {
+	n := st.NeedsAttention
+	if n == 1 && len(st.Attention) == 1 && st.Attention[0].Title != "" {
+		return strconv.Quote(st.Attention[0].Title) + " could not be synced"
+	}
+	return plural(n, "item", "items") + " could not be synced"
 }
 
 // plural renders a count with the right noun. Small enough to inline and
@@ -364,6 +397,14 @@ func (s *syncScreen) Update(msg tea.Msg) (screen, tea.Cmd) {
 			s.note = "Compacting…"
 			return s, compactCmd(s.sess.store)
 
+		case key.Matches(msg, keys.SyncReview):
+			// Pushed over this dialog rather than replacing it: the review is
+			// a detour, and coming back (esc) should find the question still
+			// asked, with its own esc meaning what it meant before.
+			if s.sess.sync.needsAttention() > 0 {
+				return s, push(newSyncAttentionScreen(s.sess))
+			}
+
 		case key.Matches(msg, keys.SyncQuitAnyway):
 			// Only the quit dialog offers this, and it has to say so to the
 			// process's exit path as well as to itself — otherwise the exit
@@ -431,6 +472,12 @@ func (s *syncScreen) View() string {
 	b.WriteString(s.question())
 	b.WriteString("\n\n")
 
+	review := s.sess.sync.needsAttention() > 0
+	if review {
+		b.WriteString(attentionPreview(s.sess.sync.status))
+		b.WriteString("\n\n")
+	}
+
 	if s.note != "" {
 		b.WriteString(helpStyle.Render(s.note))
 		b.WriteString("\n\n")
@@ -440,7 +487,7 @@ func (s *syncScreen) View() string {
 	// for the reason keymap.go exists: a footer that names a key the dispatch
 	// no longer honors is a lie the compiler cannot catch.
 	var row strings.Builder
-	for i, bind := range keys.syncHelp(s.purpose) {
+	for i, bind := range keys.syncHelp(s.purpose, review) {
 		if i > 0 {
 			row.WriteString(helpStyle.Render("   "))
 		}
@@ -459,6 +506,33 @@ func (s *syncScreen) View() string {
 
 	box := dialogBoxStyle.Render(b.String())
 	return lipgloss.Place(s.sess.width, s.sess.height, lipgloss.Center, lipgloss.Center, box)
+}
+
+// attentionPreviewRows is how many parked items the sync dialog names before
+// it says "and N more". Three is enough to recognise what is wrong without
+// turning a three-way question into a report; the review screen has the rest.
+const attentionPreviewRows = 3
+
+// attentionPreview names the first few parked items under the dialog's
+// question, one line each: what the item is and which way it failed. It reads
+// from the status (whose Attention holds the first few already), so opening
+// the dialog costs no extra round trip; the review screen fetches the full
+// list.
+func attentionPreview(st *models.SyncClientStatus) string {
+	var b strings.Builder
+	b.WriteString(labelFocusedStyle.Render("Could not be synced:"))
+	shown := 0
+	for _, is := range st.Attention {
+		if shown == attentionPreviewRows {
+			break
+		}
+		b.WriteString("\n  • " + issueLabel(is) + helpStyle.Render(" — "+issueDirectionText(is)))
+		shown++
+	}
+	if more := st.NeedsAttention - shown; more > 0 {
+		b.WriteString("\n" + helpStyle.Render("  …and "+plural(more, "more item", "more items")))
+	}
+	return b.String()
 }
 
 // question is the line at the top: what happened, and what is at stake.

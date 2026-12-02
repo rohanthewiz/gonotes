@@ -118,6 +118,15 @@ type keyMap struct {
 	SyncCompactOnly key.Binding // compact without syncing (the hub may be gone)
 	SyncLater       key.Binding // defer the prompt
 	SyncQuitAnyway  key.Binding // leave without syncing (quit dialog only)
+	// SyncReview opens the list of items sync gave up on (sync_attention.go).
+	// Offered only while there are any, so the dialog's footer never names a
+	// door to an empty room.
+	SyncReview key.Binding
+	// Dismiss and DismissAll are the review list's answers: clear the
+	// highlighted item, or every item (behind a confirm). Neither changes a
+	// note; they only stop sync reporting the item.
+	Dismiss    key.Binding
+	DismissAll key.Binding
 
 	// ---- Advanced search (query screen) -----------------------------------
 	//
@@ -447,6 +456,26 @@ func defaultKeyMap() keyMap {
 			key.WithKeys("q", "Q"),
 			key.WithHelp("q", "quit without syncing"),
 		),
+		// "a" for attention, the word the status and API use for these items.
+		// Free on the sync dialog, and far from enter and esc: it opens a list
+		// rather than answering the dialog, so it must not be a reflex key.
+		SyncReview: key.NewBinding(
+			key.WithKeys("a", "A"),
+			key.WithHelp("a", "review"),
+		),
+		// "d" on the review list reads as it does elsewhere (make this row go
+		// away), but there is no confirm here, unlike delete: dismissing loses
+		// no data, only the reminder, and the item is still in the server log.
+		Dismiss: key.NewBinding(
+			key.WithKeys("d"),
+			key.WithHelp("d", "dismiss"),
+		),
+		// Dismissing everything is shifted AND confirmed. One stray "D" should
+		// not clear a list whose whole purpose is to keep problems in view.
+		DismissAll: key.NewBinding(
+			key.WithKeys("D"),
+			key.WithHelp("D", "dismiss all"),
+		),
 
 		// "r" for read — the safe answer, and the one enter is bound to for the
 		// same reason it is bound to "save & exit" on the unsaved dialog: a
@@ -501,9 +530,13 @@ func defaultKeyMap() keyMap {
 
 // syncHelp is the sync dialog's answer set. It varies by why the dialog is up:
 // only the quit form offers "leave without syncing", and only the forms the
-// user did not open themselves describe their escape as deferring.
-func (k keyMap) syncHelp(purpose syncPurpose) []key.Binding {
+// user did not open themselves describe their escape as deferring. review
+// adds the door to the parked-item list, when there is anything in it.
+func (k keyMap) syncHelp(purpose syncPurpose, review bool) []key.Binding {
 	rows := []key.Binding{k.SyncGo, k.SyncCompact, k.SyncCompactOnly}
+	if review {
+		rows = append(rows, k.SyncReview)
+	}
 	if purpose == syncQuitting {
 		rows = append(rows, k.SyncQuitAnyway)
 		// On the quit dialog, esc is "stay in GoNotes" rather than "defer" —
@@ -515,6 +548,18 @@ func (k keyMap) syncHelp(purpose syncPurpose) []key.Binding {
 		))
 	}
 	return append(rows, k.SyncLater)
+}
+
+// syncAttentionHelp is the review list's footer. openable drops "enter view"
+// when the highlighted row is not a note on this machine (a category, or a
+// note that was never created here or has since been deleted), for the same
+// reason queryHelp drops forget: a key that does nothing on the row in front
+// of you is noise.
+func (k keyMap) syncAttentionHelp(openable bool) []key.Binding {
+	if openable {
+		return []key.Binding{k.Move, k.Open, k.Dismiss, k.DismissAll, k.Back}
+	}
+	return []key.Binding{k.Move, k.Dismiss, k.DismissAll, k.Back}
 }
 
 func (k keyMap) browseHelp() []key.Binding {

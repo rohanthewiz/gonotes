@@ -91,6 +91,12 @@ type fakeStore struct {
 	snoozeCalls   int
 	compactCalls  int
 	declineCalls  int
+	// syncAttention is the parked-item list SyncAttention returns, and
+	// dismissed records each DismissSyncAttention as "type/guid" ("" for
+	// all). A dismissal also removes the item from syncAttention and keeps the
+	// status's count in step, which is all a review screen reads back.
+	syncAttention []models.SyncIssue
+	dismissed     []string
 
 	// The summarizer's fake. summarizedText is what the last call was handed,
 	// which is how a test checks that ctrl+r sent the BODY and not, say, the
@@ -992,6 +998,54 @@ func (f *fakeStore) Summarize(text, model string) (*summarize.Result, error) {
 		return f.summarizeResult, nil
 	}
 	return &summarize.Result{Title: "Fake summary", Body: "condensed"}, nil
+}
+
+// setSyncAttention parks items for a review screen to list, and makes the
+// status (when there is one) agree on how many there are.
+func (f *fakeStore) setSyncAttention(items ...models.SyncIssue) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncAttention = items
+	if f.syncStatus != nil {
+		f.syncStatus.NeedsAttention = len(items)
+		f.syncStatus.Attention = append([]models.SyncIssue(nil), items...)
+	}
+}
+
+func (f *fakeStore) SyncAttention() ([]models.SyncIssue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return nil, f.failWith
+	}
+	return append([]models.SyncIssue(nil), f.syncAttention...), nil
+}
+
+func (f *fakeStore) DismissSyncAttention(entityType, entityGUID string) (*models.SyncClientStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWith != nil {
+		return nil, f.failWith
+	}
+	if entityType == "" && entityGUID == "" {
+		f.dismissed = append(f.dismissed, "")
+		f.syncAttention = nil
+	} else {
+		f.dismissed = append(f.dismissed, entityType+"/"+entityGUID)
+		// Both directions of the item go, as on the real server.
+		kept := f.syncAttention[:0]
+		for _, is := range f.syncAttention {
+			if is.EntityType != entityType || is.EntityGUID != entityGUID {
+				kept = append(kept, is)
+			}
+		}
+		f.syncAttention = kept
+	}
+	if f.syncStatus != nil {
+		f.syncStatus.NeedsAttention = len(f.syncAttention)
+		f.syncStatus.Attention = append([]models.SyncIssue(nil), f.syncAttention...)
+	}
+	return f.syncStatus, nil
 }
 
 func (f *fakeStore) DeclineExitSync() error {

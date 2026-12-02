@@ -2738,6 +2738,13 @@
       const pane = document.getElementById('settings-tab-settings');
       if (pane) pane.innerHTML = buildSettingsHtml();
     }
+    // The hub's "could not be synced" list is read fresh on every visit to the
+    // Sync tab (sync.js): it is not polled, and an item may have been parked
+    // or cleared since the panel was last open. Guarded because sync.js loads
+    // after this file and defines the hook itself.
+    if (tab === 'sync' && typeof window.app.refreshSyncAttention === 'function') {
+      window.app.refreshSyncAttention();
+    }
   };
 
   // showSettings is kept as the entry point other code may call; it now opens

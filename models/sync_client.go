@@ -157,7 +157,8 @@ type SyncClientStatus struct {
 	// NeedsAttention is how many items sync could not land or repair on its
 	// own, and Attention the first few of them with titles and reasons. They
 	// stay until the item syncs cleanly or the user dismisses them
-	// (DismissAttention).
+	// (DismissAttention). The whole list is AttentionItems, read on demand
+	// rather than carried here, since this status is polled every minute.
 	NeedsAttention int         `json:"needs_attention"`
 	Attention      []SyncIssue `json:"attention,omitempty"`
 }
@@ -596,6 +597,13 @@ func (sc *SyncClient) addIssuesToStatus(status *SyncClientStatus) {
 		}
 	}
 	status.Attention = withSyncIssueTitles(attention)
+}
+
+// AttentionItems returns every item parked in the attention state, oldest
+// first, with titles and note ids for display (ListSyncAttention). This is
+// what the web sync panel's and the TUI's review lists show.
+func (sc *SyncClient) AttentionItems() ([]SyncIssue, error) {
+	return ListSyncAttention(sc.peerID)
 }
 
 // DismissAttention clears items parked in the attention state: all of them

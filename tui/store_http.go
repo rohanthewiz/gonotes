@@ -1269,6 +1269,32 @@ func (s *httpStore) CompactChanges() (*models.CompactionResult, error) {
 	return &out.Compaction, nil
 }
 
+func (s *httpStore) SyncAttention() ([]models.SyncIssue, error) {
+	var out struct {
+		Items []models.SyncIssue `json:"items"`
+	}
+	if err := s.request(http.MethodGet, "/api/v1/sync/control/attention", nil, &out); err != nil {
+		return nil, serr.Wrap(err, "failed to list items needing attention")
+	}
+	return out.Items, nil
+}
+
+// DismissSyncAttention sends both fields or neither. The server refuses half
+// a name with a 400 (so "this one" can never widen to "all"), and the screen
+// only ever passes a whole item or nothing, so the body mirrors the call.
+func (s *httpStore) DismissSyncAttention(entityType, entityGUID string) (*models.SyncClientStatus, error) {
+	body := map[string]any{}
+	if entityType != "" || entityGUID != "" {
+		body["entity_type"] = entityType
+		body["entity_guid"] = entityGUID
+	}
+	var status models.SyncClientStatus
+	if err := s.request(http.MethodPost, "/api/v1/sync/control/attention/dismiss", body, &status); err != nil {
+		return nil, serr.Wrap(err, "failed to dismiss")
+	}
+	return &status, nil
+}
+
 // summarizeHTTPTimeout bounds a summarize round trip from the client side. It
 // is longer than the server's own ceiling on the model call, so a slow summary
 // fails with the SERVER's message ("the summarizer returned an empty body")

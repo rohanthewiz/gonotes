@@ -266,8 +266,8 @@ type Store interface {
 	//
 	// Sync defaults to prompt mode: nothing leaves the machine unasked, and
 	// something has to do the asking. In a terminal that is this TUI, which is
-	// why these five methods exist at a seam that otherwise only deals in
-	// notes and categories.
+	// why these methods exist at a seam that otherwise only deals in notes and
+	// categories.
 	//
 	// Which side is actually syncing differs by store, and the difference is
 	// invisible above this line: the local store drives the sync client this
@@ -295,6 +295,18 @@ type Store interface {
 	// without syncing. Useful precisely when the hub is unreachable, which is
 	// when an unsynced log grows.
 	CompactChanges() (*models.CompactionResult, error)
+
+	// SyncAttention lists every item sync has parked as needing attention
+	// (changes that did not land and could not be repaired), oldest first,
+	// with titles and note ids filled in. The status carries only the first
+	// few; this is the whole list, read when the review screen opens.
+	SyncAttention() ([]models.SyncIssue, error)
+
+	// DismissSyncAttention clears one parked item (both directions of it), or
+	// every one when entityType and entityGUID are both empty, and returns the
+	// status afterwards so the banner can catch up without waiting for a poll.
+	// It changes no notes on either side; it only stops sync reporting them.
+	DismissSyncAttention(entityType, entityGUID string) (*models.SyncClientStatus, error)
 
 	// DeclineExitSync records that the user has answered the quit-time sync
 	// question with "no", so the exit path does not then sync anyway.

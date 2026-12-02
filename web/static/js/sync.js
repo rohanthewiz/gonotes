@@ -559,6 +559,8 @@
   //   POST /sync/control/sync-now  {compact:bool} — run a cycle
   //   POST /sync/control/snooze    defer the prompt without syncing
   //   POST /sync/control/compact   collapse the pending log without syncing
+  //   GET  /sync/control/attention          items sync gave up on (the list)
+  //   POST /sync/control/attention/dismiss  clear one of them, or all
   //
   // Everything here is inert when the server reports enabled:false, which is
   // every installation that has not configured a hub.
@@ -585,6 +587,11 @@
       return;
     }
     renderSpokeBanner();
+    // A list on screen whose count no longer matches the status is stale: a
+    // cycle parked something new, or an item synced and cleared itself.
+    if (isSyncTabShown() && (attentionItems === null || attentionItems.length !== parkedCount())) {
+      loadSyncAttention();
+    }
   }
 
   // spokeSummary phrases the state in the two terms a person holds: how much
@@ -613,7 +620,6 @@
     // are in the server log and on the status (push_rejections, attention).
     // A refusal that sync repaired by resending the item in full landed, so
     // push_rejected alone is not named.
-    const plural = (n, one, many) => n + ' ' + (n === 1 ? one : many);
     if (spokeStatus.push_retrying > 0) {
       parts.push(plural(spokeStatus.push_retrying, 'item was', 'items were') +
         ' refused by the hub and will be sent again');
@@ -623,24 +629,64 @@
         ' from the hub could not be saved and will be pulled again');
     }
     if (spokeStatus.needs_attention > 0) {
-      const items = spokeStatus.attention || [];
-      if (spokeStatus.needs_attention === 1 && items.length === 1 && items[0].title) {
-        parts.push('“' + items[0].title + '” could not be synced');
-      } else {
-        parts.push(plural(spokeStatus.needs_attention, 'item', 'items') + ' could not be synced');
-      }
+      parts.push(attentionPhrase());
     }
     return parts.join(', ');
   }
 
+  // plural renders a count with the right noun.
+  function plural(n, one, many) {
+    return n + ' ' + (n === 1 ? one : many);
+  }
+
+  // attentionPhrase words the parked items for a sentence: the one item by
+  // its title when that is all there is and it has one, otherwise a count.
+  // Shared by the due summary and the attention-only banner, so the two
+  // cannot describe the same state in different words. The TUI's
+  // attentionPhrase (tui/sync.go) says the same.
+  function attentionPhrase() {
+    const n = spokeStatus.needs_attention;
+    const items = spokeStatus.attention || [];
+    if (n === 1 && items.length === 1 && items[0].title) {
+      return '“' + items[0].title + '” could not be synced';
+    }
+    return plural(n, 'item', 'items') + ' could not be synced';
+  }
+
+  // The banner is raised by either of two conditions:
+  //
+  //   due           a cycle is owed (prompt mode): the full question, with
+  //                 Review added when anything is also parked
+  //   parked only   sync gave up on something: what, and Review
+  //
+  // The second exists because a parked item is not tied to the clock. In auto
+  // mode nothing is ever due, and in prompt mode a sync that just ran leaves
+  // the clock quiet for hours, so an item sync gave up on would otherwise go
+  // unmentioned. It stays until the item syncs or is dismissed; dismissing is
+  // how the user says "seen it", which is why Later does not hide it.
   function renderSpokeBanner() {
     const el = document.getElementById('sync-due-banner');
     if (!el) return;
 
-    const show = spokeStatus && spokeStatus.enabled && spokeStatus.due;
-    if (!show) {
+    const enabled = !!(spokeStatus && spokeStatus.enabled);
+    const due = enabled && spokeStatus.due;
+    const parked = enabled && spokeStatus.needs_attention > 0;
+    if (!due && !parked) {
       el.hidden = true;
       el.innerHTML = '';
+      return;
+    }
+
+    const reviewBtn = parked
+      ? '<button class="btn btn-secondary" onclick="app.reviewSyncAttention()" ' +
+        'title="See what could not be synced and why, open it, or dismiss it">Review</button>'
+      : '';
+
+    if (!due) {
+      el.innerHTML =
+        '<span class="sync-due-text">⚠ ' + escapeHtml(attentionPhrase()) + '.</span>' +
+        '<span class="sync-due-actions">' + reviewBtn + '</span>';
+      el.hidden = false;
       return;
     }
 
@@ -670,6 +716,7 @@
           ? '<button class="btn btn-secondary" onclick="app.spokeCompactChanges()" ' +
             'title="Pack the pending changes down without contacting the hub">Compact only</button>'
           : '') +
+        reviewBtn +
         '<button class="btn btn-secondary" onclick="app.spokeSnooze()">Later</button>' +
       '</span>';
     el.hidden = false;
@@ -755,6 +802,228 @@
       showToast('Compaction failed: ' + err.message, 'error');
     }
     renderSpokeBanner();
+  };
+
+  // ============================================
+  // Spoke sync: items that could not be synced
+  //
+  // When a change will not land and cannot be repaired, the sync client parks
+  // the item ("attention", models/sync_issues.go) and stops trying. The status
+  // only counts them (and carries the first few), so this is the full list,
+  // in the Sync tab of the settings panel:
+  //
+  //   banner "Review" ──► openSettingsPanel('sync') ──► showSettingsTab
+  //                                                        │
+  //   GET  /sync/control/attention          ◄──────────────┘ refreshSyncAttention
+  //   POST /sync/control/attention/dismiss  {entity_type, entity_guid} or {}
+  //
+  // The list is read when the tab is shown, after each dismissal, and when a
+  // status poll finds the count changed while the tab is open. It is not
+  // polled on its own: nobody needs it fresher than the moment they look.
+  // ============================================
+
+  // attentionItems is the last list read, or null before the first read.
+  let attentionItems = null;
+
+  function isSyncTabShown() {
+    const overlay = document.getElementById('settings-overlay');
+    const pane = document.getElementById('settings-tab-sync');
+    return !!(overlay && overlay.classList.contains('open') && pane && !pane.hidden);
+  }
+
+  // parkedCount is how many rows the status says are parked (0 with no hub).
+  function parkedCount() {
+    return spokeStatus && spokeStatus.enabled ? (spokeStatus.needs_attention || 0) : 0;
+  }
+
+  // loadSyncAttention reads the full list and renders it. With nothing parked
+  // (or no hub at all) it skips the request and hides the section, which is
+  // every installation without a hub and most with one.
+  async function loadSyncAttention() {
+    if (parkedCount() === 0) {
+      attentionItems = [];
+      renderSyncAttention();
+      return;
+    }
+    try {
+      const resp = await apiRequest('/sync/control/attention', { quiet: true });
+      attentionItems = (resp && resp.data && resp.data.items) || [];
+    } catch (err) {
+      // Keep whatever was on screen: one failed read is not a reason to
+      // claim the list is empty, and the next visit or poll reads it again.
+      console.warn('Could not read the items sync could not land', err);
+      return;
+    }
+    renderSyncAttention();
+  }
+
+  // refreshSyncAttention is app.js's hook into this, called whenever the Sync
+  // tab is shown.
+  window.app.refreshSyncAttention = function() {
+    loadSyncAttention();
+  };
+
+  // reviewSyncAttention is the banner's Review button.
+  window.app.reviewSyncAttention = function() {
+    window.app.openSettingsPanel('sync');
+  };
+
+  // attentionLabel names an item: a note by its title, a category with the
+  // word in front, and one that is not on this machine (never created here,
+  // or deleted since) by the start of its GUID, the handle the server log
+  // uses. Mirrors the TUI's issueLabel.
+  function attentionLabel(it) {
+    if (it.title) {
+      return it.entity_type === 'category' ? 'Category “' + it.title + '”' : '“' + it.title + '”';
+    }
+    const guid = it.entity_guid || '';
+    const short = guid.length > 8 ? guid.slice(0, 8) + '…' : guid;
+    return (it.entity_type === 'category' ? 'A category' : 'A note') + ' not on this machine (' + short + ')';
+  }
+
+  // attentionDirection says which way it failed, in terms of what is missing
+  // where: the user's edit is not on the hub, or the hub's edit is not here.
+  function attentionDirection(it) {
+    return it.direction === 'pull'
+      ? 'A change from the hub was not saved here'
+      : 'Your change did not reach the hub';
+  }
+
+  // attentionNote finds the note a row is about in the loaded library.
+  // state.notes is the whole library (loadNotes takes no limit; filters run
+  // client-side), so a note that is here and the user's is in it. A row
+  // whose note is not found gets no Open button rather than one that fails.
+  function attentionNote(it) {
+    if (it.entity_type !== 'note') return null;
+    const notes = getState().notes || [];
+    return notes.find(n => n.guid === it.entity_guid) || null;
+  }
+
+  function renderSyncAttention() {
+    const section = document.getElementById('sync-attention');
+    const list = document.getElementById('sync-attention-list');
+    if (!section || !list) return;
+
+    const items = attentionItems || [];
+    list.textContent = '';
+    if (items.length === 0) {
+      section.hidden = true;
+      return;
+    }
+
+    const heading = document.getElementById('sync-attention-heading');
+    if (heading) heading.textContent = 'Could not be synced (' + items.length + ')';
+    // One item has its own Dismiss; a second button doing the same is noise.
+    const dismissAll = document.getElementById('sync-attention-dismiss-all');
+    if (dismissAll) dismissAll.hidden = items.length < 2;
+
+    items.forEach(it => list.appendChild(attentionRow(it)));
+    section.hidden = false;
+  }
+
+  // attentionRow builds one item. DOM nodes and textContent rather than an
+  // HTML string: titles and reasons are user text and Go error chains, and
+  // building them as text means there is nothing to escape and nothing to
+  // get wrong.
+  function attentionRow(it) {
+    const li = document.createElement('li');
+    li.className = 'sync-attention-item';
+
+    const title = document.createElement('div');
+    title.className = 'sync-attention-title';
+    title.textContent = attentionLabel(it);
+    li.appendChild(title);
+
+    const meta = document.createElement('div');
+    meta.className = 'sync-attention-meta';
+    meta.textContent = attentionDirection(it) +
+      (it.updated_at ? ' · ' + formatRelativeTime(it.updated_at) : '');
+    li.appendChild(meta);
+
+    if (it.reason) {
+      const why = document.createElement('div');
+      why.className = 'sync-attention-reason';
+      why.textContent = it.reason;
+      li.appendChild(why);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'sync-attention-actions';
+    const note = attentionNote(it);
+    if (note) {
+      actions.appendChild(attentionButton('Open', 'Show this note', () => {
+        // Close the panel first: the note opens in the preview pane, which
+        // the panel's overlay would otherwise cover.
+        window.app.closeSettingsPanel();
+        window.app.selectNote(note.id);
+      }));
+    }
+    const dismiss = attentionButton('Dismiss',
+      'Stop reporting this item. Your notes are not changed.',
+      () => dismissSyncAttentionItem(it, dismiss));
+    actions.appendChild(dismiss);
+    li.appendChild(actions);
+    return li;
+  }
+
+  function attentionButton(label, title, onClick) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-secondary btn-sm';
+    btn.textContent = label;
+    btn.title = title;
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  // dismissSyncAttentionItem clears one item (both directions of it, if it is
+  // parked both ways). The response is the status after the dismissal, so the
+  // banner catches up at once instead of at the next minute's poll.
+  async function dismissSyncAttentionItem(it, btn) {
+    btn.disabled = true;
+    try {
+      const resp = await apiRequest('/sync/control/attention/dismiss', {
+        method: 'POST',
+        quiet: true,
+        body: JSON.stringify({ entity_type: it.entity_type, entity_guid: it.entity_guid })
+      });
+      if (resp && resp.data) spokeStatus = resp.data;
+      // The label opens a row ("Category …", "A note …"); mid-sentence it
+      // reads lower case. A quoted title is unaffected.
+      const label = attentionLabel(it);
+      showToast('Dismissed ' + label.charAt(0).toLowerCase() + label.slice(1), 'success');
+    } catch (err) {
+      btn.disabled = false;
+      showToast('Could not dismiss: ' + err.message, 'error');
+      return;
+    }
+    renderSpokeBanner();
+    await loadSyncAttention();
+  }
+
+  // dismissSyncAttention is "Dismiss all". It asks first: the list exists to
+  // keep problems in view, and one click should not be able to empty it. A
+  // native confirm, as the app's other yes/no questions are.
+  window.app.dismissSyncAttention = async function() {
+    const n = (attentionItems || []).length;
+    if (!confirm('Dismiss all ' + plural(n, 'item', 'items') + ' that could not be synced?\n\n' +
+        'Your notes are not changed; sync only stops reporting them.')) {
+      return;
+    }
+    try {
+      const resp = await apiRequest('/sync/control/attention/dismiss', {
+        method: 'POST',
+        quiet: true,
+        body: JSON.stringify({})
+      });
+      if (resp && resp.data) spokeStatus = resp.data;
+      showToast('Dismissed every item that could not be synced', 'success');
+    } catch (err) {
+      showToast('Could not dismiss: ' + err.message, 'error');
+      return;
+    }
+    renderSpokeBanner();
+    await loadSyncAttention();
   };
 
   // The exit half of "prompt after two hours, or on exit". A tab closing is

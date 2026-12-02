@@ -88,6 +88,12 @@ func TestBindingKeys(t *testing.T) {
 		{"save and exit", keys.SaveExit, []string{"s", "y", "Y", "enter"}},
 		{"discard unsaved changes", keys.DiscardExit, []string{"d", "D"}},
 		{"keep editing", keys.CancelExit, []string{"esc", "c"}},
+
+		// The sync review list (N-088). Review must stay off enter and esc,
+		// which answer the dialog it opens from; dismiss-all stays shifted.
+		{"review unsynced items", keys.SyncReview, []string{"a", "A"}},
+		{"dismiss a parked item", keys.Dismiss, []string{"d"}},
+		{"dismiss every parked item", keys.DismissAll, []string{"D"}},
 	}
 
 	for _, tc := range cases {
@@ -223,17 +229,27 @@ func TestHelpSetsAreHandled(t *testing.T) {
 			// so a footer that offered it would be advertising a key that
 			// does nothing.
 			screen: "sync (due)",
-			help:   keys.syncHelp(syncDue),
+			help:   keys.syncHelp(syncDue, true),
 			handled: []key.Binding{
 				keys.SyncGo, keys.SyncCompact, keys.SyncCompactOnly, keys.SyncLater,
+				keys.SyncReview,
 			},
 		},
 		{
 			screen: "sync (quitting)",
-			help:   keys.syncHelp(syncQuitting),
+			help:   keys.syncHelp(syncQuitting, true),
 			handled: []key.Binding{
+				keys.SyncReview,
 				keys.SyncGo, keys.SyncCompact, keys.SyncCompactOnly,
 				keys.SyncLater, keys.SyncQuitAnyway,
+			},
+		},
+		{
+			// The openable variant is the superset; the other drops Open.
+			screen: "sync attention",
+			help:   keys.syncAttentionHelp(true),
+			handled: []key.Binding{
+				keys.Move, keys.Open, keys.Dismiss, keys.DismissAll, keys.Back,
 			},
 		},
 	}
@@ -273,8 +289,9 @@ func TestHelpSetsHaveText(t *testing.T) {
 		"prompt":        keys.promptHelp(),
 		"duplicate":     keys.duplicateHelp(),
 		"unsaved":       keys.unsavedHelp(),
-		"sync":          keys.syncHelp(syncDue),
-		"syncQuitting":  keys.syncHelp(syncQuitting),
+		"sync":          keys.syncHelp(syncDue, true),
+		"syncQuitting":  keys.syncHelp(syncQuitting, true),
+		"syncAttention": keys.syncAttentionHelp(true),
 	}
 	for name, set := range sets {
 		for i, b := range set {
